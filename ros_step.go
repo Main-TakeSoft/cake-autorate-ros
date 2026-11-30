@@ -8,7 +8,10 @@
 package main
 
 import (
+	"fmt"
 	"math"
+	"sort"
+	"strings"
 	"time"
 )
 
@@ -55,6 +58,100 @@ type rosState struct {
 	failed     int
 	downWrites int
 	upWrites   int
+
+	// why collects the causes of the rate changes of each direction since
+	// its last write, for the log of the next write.
+	why [2]rosWhy
+}
+
+// rosWhy are the causes of the rate changes of a direction.
+type rosWhy struct {
+	bbDecreases  int // decreases on bufferbloat
+	decays       int // steps toward the base rate at low load
+	maxDeltaUs   float64
+	maxDeltaRTT  time.Duration // RTT of the ping with maxDeltaUs
+	maxDeltaRefl string
+	thrUs        float64 // threshold at maxDeltaUs
+	windowCount  int     // delay window at the last decrease
+	owdPings     int     // pings above the threshold with one-way delays
+	rttPings     int     // pings above the threshold with RTT/2
+	overThr      map[string]int
+	achievedKbps float64 // at the last decrease
+}
+
+// rosAfterPing collects the causes of the decisions of a ping, then
+// flushes. Core calls it after each ping (ROS hook in HandlePing).
+func (c *Core) rosAfterPing(p PingResult) {
+	s := c.ros
+	if s == nil {
+		return
+	}
+	if !p.Timeout && c.state == StateRunning {
+		for _, dir := range Directions() {
+			ds := c.getDirState(dir)
+			w := &s.why[dirIdx(dir)]
+			if ds.lastHighDelay {
+				if w.overThr == nil {
+					w.overThr = make(map[string]int)
+				}
+				w.overThr[p.Reflector]++
+				if c.lastPingOWD {
+					w.owdPings++
+				} else {
+					w.rttPings++
+				}
+				if ds.lastDeltaUs > w.maxDeltaUs {
+					w.maxDeltaUs = ds.lastDeltaUs
+					w.maxDeltaRTT = p.RTT
+					w.maxDeltaRefl = p.Reflector
+					dc := c.link.DirConfig(dir)
+					w.thrUs = dc.OWDDeltaDelayThrMs*1000 + WirePacketCompensationUs(ds.mtuBytes, int(ds.shaperRateKbps))
+				}
+			}
+			if ds.lastBBTime.Equal(p.Timestamp) {
+				w.bbDecreases++
+				w.windowCount = ds.delayWindowCount
+				w.achievedKbps = ds.achievedKbps
+			}
+			if ds.lastDecayTime.Equal(p.Timestamp) {
+				w.decays++
+			}
+		}
+	}
+	c.rosFlush(p.Timestamp)
+}
+
+// describe returns the causes of a change of the direction for the log.
+func (w *rosWhy) describe(c *Core, dir Direction, from, to int) string {
+	ds := c.getDirState(dir)
+	var b strings.Builder
+	switch {
+	case to > from:
+		fmt.Fprintf(&b, "up: high load %.0f%%", 100*ds.loadPercent)
+	case w.bbDecreases > 0:
+		fmt.Fprintf(&b, "down: bufferbloat, %d decreases, window %d/%d (thr %d), achieved %.0f kbps",
+			w.bbDecreases, w.windowCount, len(ds.delayWindow), c.cfg.BufferbloatDetectionThr, w.achievedKbps)
+	case w.decays > 0:
+		fmt.Fprintf(&b, "down: decay to base %d kbps (%d steps)", c.link.DirConfig(dir).BaseRateKbps, w.decays)
+	default:
+		fmt.Fprintf(&b, "down: rate reset (state %s)", c.state)
+	}
+	if w.maxDeltaUs > 0 {
+		fmt.Fprintf(&b, "; max delta %.1f ms > thr %.1f ms (%s, RTT %.1f ms)",
+			w.maxDeltaUs/1000, w.thrUs/1000, w.maxDeltaRefl, float64(w.maxDeltaRTT.Microseconds())/1000)
+		refl := make([]string, 0, len(w.overThr))
+		for r := range w.overThr {
+			refl = append(refl, r)
+		}
+		sort.Strings(refl)
+		parts := make([]string, len(refl))
+		for i, r := range refl {
+			parts[i] = fmt.Sprintf("%s×%d", r, w.overThr[r])
+		}
+		fmt.Fprintf(&b, "; over thr: %s (%d of %d reflectors; OWD %d, RTT/2 %d pings)",
+			strings.Join(parts, " "), len(refl), len(c.reflectors), w.owdPings, w.rttPings)
+	}
+	return b.String()
 }
 
 func dirIdx(dir Direction) int {
@@ -95,6 +192,7 @@ func (c *Core) ROSSync(open bool, dlKbps, ulKbps int, resetDelays bool, now time
 		}
 		s.known = true
 		s.applied = [2]int{dlKbps, ulKbps}
+		s.why = [2]rosWhy{}
 		// The next increase waits the full interval.
 		s.lastChange = [2]time.Time{now, now}
 		c.dl.shaperRateKbps = float64(dlKbps)
@@ -222,6 +320,8 @@ func (c *Core) rosFlush(now time.Time) {
 		if target[i] == s.applied[i] {
 			continue
 		}
+		c.logger.Infof("[%s] routeros: [%s] %s", c.name, dir, s.why[i].describe(c, dir, s.applied[i], target[i]))
+		s.why[i] = rosWhy{}
 		if down[i] {
 			s.downWrites++
 		}

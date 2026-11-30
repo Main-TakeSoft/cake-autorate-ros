@@ -69,12 +69,21 @@ Szkic — do sprawdzenia składni na 7.2x:
 /container mounts add list=autorate-dane src=usb-kontenery/autorate-dane dst=/data
 /container add remote-image=ghcr.io/main-takesoft/cake-autorate-ros:latest \
     interface=veth-kontenery root-dir=usb-kontenery/autorate envlist=autorate \
-    mountlists=autorate-dane logging=yes start-on-boot=yes name=autorate
+    mountlists=autorate-dane logging=yes start-on-boot=yes restart-policy=on-failure name=autorate
 ```
 
-(Na starszych 7.x: `envs name=`, `mounts name=`, `/container add envlist=… mounts=…`.) Czy RouterOS przyjmuje `remote-image=ghcr.io/…` bez zmiany `registry-url` — do sprawdzenia; w razie problemu obraz na docker.io.
+Sprawdzone na RB5009 (7.25): pull z `ghcr.io` bez zmiany `registry-url`, składnia `envs`/`mounts` z `list=` oraz `envlists`/`mountlists`. `restart-policy=on-failure` (od 7.25) uruchamia kontener ponownie po awarii programu; zatrzymanie ręczne (`/container stop`) go nie wznawia. Strażnik limitu po stronie routera nadal jest potrzebny (kontener może nie wstać, np. bez pendrive'a).
 
-Kontener potrzebuje surowych gniazd ICMP (pinger) — w RouterOS działa jako root. Pingi z kontenera muszą przechodzić przez kolejkę `wan` (jej `target`), inaczej nie widzą kolejki.
+Kontener potrzebuje surowych gniazd ICMP (pinger) — w RouterOS działa jako root. W trybie `routeros` pingi idą zwykłym routingiem routera: program nie ustawia `ping_interface` (interfejsy z configu są interfejsami RouterOS, nie kontenera) i nie dodaje reguł `ip rule`. Pingi **nie** muszą przechodzić przez kolejkę `wan` — `target` kolejki nie obejmuje 172.17.0.0/24 i tak zostaje: sterownik wykrywa bufor u operatora (opóźnienie rośnie, gdy kolejka `wan` przepuszcza więcej, niż łącze LTE zdąży wysłać), a pingi poza kolejką nie czekają w CAKE.
+
+Każdy zapis limitu ma w logu przyczynę dla zmienionego kierunku, np.:
+
+```
+routeros: limit 200000/30000 -> 140000/30000 kbps (dl/ul; load 0%/0%)
+routeros: [dl] down: bufferbloat, 3 decreases, window 4/6 (thr 2), achieved 900 kbps; max delta 48.0 ms > thr 30.0 ms (1.1.1.1, RTT 92.0 ms); over thr: 1.1.1.1×4 9.9.9.9×1 (2 of 4 reflectors; OWD 5, RTT/2 0 pings)
+```
+
+`OWD` = pingi z jednokierunkowym opóźnieniem (ICMP timestamp), `RTT/2` = bez niego. Jeden reflektor wysoko przy zerowym obciążeniu wskazuje na szum pomiaru, a nie bufor.
 
 ## Porównanie trybów offline
 

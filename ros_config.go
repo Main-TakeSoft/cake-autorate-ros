@@ -212,5 +212,17 @@ func (c *Config) finishRouterOS() error {
 		return nil
 	}
 	c.RouterOS.applyDefaults()
-	return c.RouterOS.validate(c)
+	if err := c.RouterOS.validate(c); err != nil {
+		return err
+	}
+	// The interfaces of the link are RouterOS interfaces, not interfaces
+	// of the container: the pings go through the routing of the router
+	// (no ping interface, no policy routing rules).
+	if c.PingInterfaceName != "" {
+		return fmt.Errorf("routeros: ping_interface is not supported (the pings use the routing of the router)")
+	}
+	for i := range c.Links {
+		c.Links[i].PingInterfaceName = ""
+	}
+	return nil
 }

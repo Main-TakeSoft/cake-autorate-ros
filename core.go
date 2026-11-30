@@ -440,7 +440,7 @@ func (c *Core) HandleRate(stats RateStats) {
 
 // HandlePing processes a ping reply or timeout.
 func (c *Core) HandlePing(result PingResult) {
-	defer c.rosFlush(result.Timestamp) // ROS: ros_step.go
+	defer c.rosAfterPing(result) // ROS: ros_step.go
 	if c.state != StateRunning {
 		return
 	}

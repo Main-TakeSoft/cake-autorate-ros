@@ -21,6 +21,9 @@ links:
 # Jednokierunkowe opóźnienia (ICMP timestamp) - do sprawdzenia w dry_run,
 # czy przechodzą przez NAT RouterOS i sieć Orange; jeśli nie: icmp.
 ping_method: icmp-timestamp
+# Bez ping_interface: w trybie routeros pingi idą routingiem routera
+# (ping_interface jest ignorowane na łączu, a na najwyższym poziomie to błąd).
+# ping_source_addr jest opcjonalne (adres kontenera, np. 172.17.0.2).
 # latency | balanced | bandwidth (porównanie offline: polecenie replay)
 mode: balanced
 

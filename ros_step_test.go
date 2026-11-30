@@ -395,3 +395,47 @@ func TestROS_RecordAndReplay(t *testing.T) {
 		t.Fatalf("replay hours %v", res.hours)
 	}
 }
+
+func TestROSConfig_NoPingInterface(t *testing.T) {
+	cfg := rosTestConfig()
+	cfg.Links[0].PingInterfaceName = "ether1"
+	if err := cfg.finishRouterOS(); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Links[0].PingInterfaceName != "" {
+		t.Fatalf("ping_interface %q in the routeros mode", cfg.Links[0].PingInterfaceName)
+	}
+	cfg.PingInterfaceName = "ether1"
+	if err := cfg.finishRouterOS(); err == nil {
+		t.Fatal("top-level ping_interface: no error")
+	}
+}
+
+// The log of a write tells the cause: bufferbloat with the reflectors
+// above the threshold.
+func TestROS_WhyBufferbloat(t *testing.T) {
+	c, act, t0 := newROSTestCore(t)
+	c.lastPingOWD = true
+	ts := t0.Add(time.Second)
+	c.dl.lastHighDelay = true
+	c.dl.lastDeltaUs = 48000
+	c.dl.lastBBTime = ts
+	c.dl.delayWindowCount = 4
+	c.dl.shaperRateKbps = 150000
+	c.rosAfterPing(PingResult{Reflector: "1.1.1.1", RTT: 90 * time.Millisecond, Timestamp: ts})
+	if len(act.writes) != 1 {
+		t.Fatalf("writes %v", act.writes)
+	}
+	// The causes are cleared after the write; check the text before.
+	w := rosWhy{bbDecreases: 1, windowCount: 4, maxDeltaUs: 48000, thrUs: 30000, maxDeltaRefl: "1.1.1.1",
+		maxDeltaRTT: 90 * time.Millisecond, owdPings: 1, overThr: map[string]int{"1.1.1.1": 1}}
+	got := w.describe(c, DL, 200000, 140000)
+	for _, want := range []string{"bufferbloat", "1 decreases", "max delta 48.0 ms > thr 30.0 ms", "1.1.1.1×1", "OWD 1"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("describe = %q, no %q", got, want)
+		}
+	}
+	if c.ros.why[0].bbDecreases != 0 {
+		t.Fatalf("causes not cleared after the write: %+v", c.ros.why[0])
+	}
+}
