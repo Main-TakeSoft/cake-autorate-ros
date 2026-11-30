@@ -218,6 +218,10 @@ type Config struct {
 	// and resume. Empty: no control socket.
 	ControlSocket string `yaml:"control_socket"`
 
+	// RouterOS: the limit of a RouterOS queue through the API instead of
+	// CAKE on this host (ROS: ros_config.go).
+	RouterOS *RouterOSConfig `yaml:"routeros" json:"routeros,omitempty"`
+
 	// unknownKeys are the keys in the config file that the program does not
 	// know (for example, a typing error). LoadConfig sets them.
 	unknownKeys []string
@@ -445,6 +449,9 @@ func LoadConfig(path string) (*Config, error) {
 	cfg.setDefaultModes()
 
 	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid config: %w", err)
+	}
+	if err := cfg.finishRouterOS(); err != nil { // ROS: ros_config.go
 		return nil, fmt.Errorf("invalid config: %w", err)
 	}
 

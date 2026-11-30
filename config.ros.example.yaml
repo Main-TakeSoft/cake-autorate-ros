@@ -1,0 +1,62 @@
+# cake-autorate-ros: przykładowa konfiguracja dla RB5009 (LTE na ether1,
+# simple queue "wan"). Plik leży w mount kontenera jako /data/config.yaml.
+# Wszystkie pozostałe klucze cake-autorate-go mają wartości domyślne
+# (cake-autorate-ros --defaults).
+
+links:
+  - name: lte
+    download:
+      interface: ether1        # tylko informacyjnie (liczniki czyta routeros.interface)
+      adjust: true
+      min_rate_kbps: 80000
+      base_rate_kbps: 200000   # punkt startowy po IDLE/STALL
+      max_rate_kbps: 300000
+    upload:
+      interface: ether1
+      adjust: true
+      min_rate_kbps: 20000
+      base_rate_kbps: 30000
+      max_rate_kbps: 50000
+
+# Jednokierunkowe opóźnienia (ICMP timestamp) - do sprawdzenia w dry_run,
+# czy przechodzą przez NAT RouterOS i sieć Orange; jeśli nie: icmp.
+ping_method: icmp-timestamp
+# latency | balanced | bandwidth (porównanie offline: polecenie replay)
+mode: balanced
+
+# Logi: stderr trafia do logu RouterOS (/container logging=yes).
+log_to_file: false
+debug: false
+
+# Nagrania do porównania trybów (ok. 1,5 MB/h). Katalog musi istnieć -
+# obraz tworzy /data/rec przy starcie. Każdy start = nowy plik.
+record_dir: /data/rec
+record_max_mb: 200
+
+routeros:
+  address: 172.17.0.1:8728
+  user: autorate
+  password_env: ROS_PASSWORD   # /container envs; albo password_file: /data/ros-password
+  timeout_ms: 2000
+  queue: wan
+  interface: ether1
+  counters_interval_ms: 500
+  mtu_dl: 1500
+  mtu_ul: 1500
+
+  dl_step_kbps: 20000
+  ul_step_kbps: 5000
+  min_write_interval_s: 2      # min. odstęp między zapisami (zapis = flash)
+  up_interval_s: 45            # +1 krok nie częściej niż co tyle s od zmiany kierunku
+  up_only_high_load: true
+  down_hysteresis_kbps: 0      # np. 5000: nie schodź o krok przy drobnym spadku
+
+  gate_interface: ether1       # zapis tylko, gdy aktywna trasa domyślna wychodzi przez ether1
+  gate_interval_s: 5
+  resume_delay_s: 20           # po powrocie LTE: wan-monitor ustawia swój limit, potem przejmujemy
+
+  dry_run: true                # najpierw tylko obserwacja!
+
+  # Limit ustawiany przy normalnym zatrzymaniu (0 = bez zmiany).
+  stop_dl_kbps: 210000
+  stop_ul_kbps: 30000

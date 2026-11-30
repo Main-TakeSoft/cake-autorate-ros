@@ -34,6 +34,9 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "calibrate" {
 		os.Exit(runCalibrate(os.Args[2:]))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "replay" { // ROS: ros_replay.go
+		os.Exit(runReplay(os.Args[2:]))
+	}
 	configPath := flag.String("config", "/etc/cake-autorate/config.yaml", "path to configuration file")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	showDefaults := flag.Bool("defaults", false, "print default configuration and exit")
@@ -187,12 +190,14 @@ func main() {
 	// config has no control socket. At the stop, the rules of this process
 	// go away.
 	pinner := NewPinner(cfg.Links, logger)
-	pinner.Clear()
-	defer func() {
-		if err := pinner.Close(); err != nil {
-			logger.Errorf("the rules of table %s stay: %v (remove them with \"ip rule del lookup %s\")", pinTable, err, pinTable)
-		}
-	}()
+	if cfg.RouterOS == nil { // ROS: no policy routing on this host
+		pinner.Clear()
+		defer func() {
+			if err := pinner.Close(); err != nil {
+				logger.Errorf("the rules of table %s stay: %v (remove them with \"ip rule del lookup %s\")", pinTable, err, pinTable)
+			}
+		}()
+	}
 
 	var calib *Calibrator
 	if cfg.ControlSocket != "" {

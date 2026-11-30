@@ -1,134 +1,94 @@
-# cake-autorate-go
+# cake-autorate-ros
 
-**A Go rewrite of [cake-autorate](https://github.com/lynxthecat/cake-autorate). It started as an experiment: how much fewer resources does a native program use than the original Bash scripts? Now, it also has changes to the algorithm for variable links such as LTE and 5G: low bufferbloat and high throughput.**
+Sterownik limitu łącza LTE dla **MikroTik RouterOS** (RB5009, RouterOS 7.2x), uruchamiany w kontenerze na routerze. CAKE zostaje w RouterOS (simple queue); program nie jest w torze ruchu — czyta liczniki interfejsu i ustawia `max-limit` kolejki przez **RouterOS API (8728)**, na podstawie wzrostu opóźnienia ponad bazowe (algorytm cake-autorate).
 
-> **WARNING:** This project is experimental, and AI tools wrote most of the
-> code. The author still tests it. Use it at your own risk and with much
-> caution: it can operate incorrectly or set incorrect rates on your traffic
-> shaper. If you need a proven solution, use the
-> [original cake-autorate](https://github.com/lynxthecat/cake-autorate).
+> **Eksperyment.** Najpierw uruchamiaj z `dry_run: true` i czytaj logi.
 
-## Attribution
+## Pochodzenie i licencja
 
-This project is a Go reimplementation of [cake-autorate](https://github.com/lynxthecat/cake-autorate) by [lynxthecat](https://github.com/lynxthecat) and the contributors. The original algorithm, design and research are their work.
+- Fork [megglos/cake-autorate-go](https://github.com/megglos/cake-autorate-go) od commita **`44e953fd7a239290e21264f2156dfd7ec2ec5e3f`** (2026-11-10), który jest przepisaniem na Go [lynxthecat/cake-autorate](https://github.com/lynxthecat/cake-autorate).
+- Algorytm, projekt i badania: lynxthecat i współtwórcy; implementacja w Go: megglos i współtwórcy. Licencja **GPL-2.0** ([LICENSE](LICENSE)), bez zmian.
+- Oryginalny README: [README.upstream.md](README.upstream.md); dokumentacja upstreamu: [docs/](docs/). Ścieżka modułu Go (`github.com/megglos/cake-autorate-go`) zostaje bez zmian, żeby nie ruszać plików upstreamu.
 
-The original project has the [GPL-2.0](https://www.gnu.org/licenses/old-licenses/gpl-2.0.html) license. This rewrite has the same license.
+## Co dodaje fork
 
-## What it does
-
-cake-autorate-go changes the bandwidth of CAKE shapers to follow the capacity of a variable link, for example LTE or 5G. It measures the delay with pings and the load of the link. When the delay increases, it decreases the rate. When the link is busy and the delay is low, it increases the rate.
-
-![The LuCI status page: the rates, the delays and the graphs of a link](docs/images/luci-status.png)
-
-### Starlink
-
-cake-autorate-go has no special support for Starlink, and we do not plan it. In a test in October 2026 (one dish, bypass mode, no shaper), Starlink had almost no bufferbloat:
-
-| Waveform | Download | Upload | Delay, median (p95) |
-|---|---|---|---|
-| A+ | 109.8 Mbit/s | 30.2 Mbit/s | idle 36.5 ms (48.1), download 35.8 ms (48.3), upload 27.1 ms (39.2) |
-
-The load did not increase the delay. Some single delays of 90 to 100 ms occurred, probably at the satellite changes every 15 s. These delays are not a queue, and a shaper cannot remove them. Thus, on Starlink, start without a shaper. If you see bufferbloat on Starlink, please open an issue with a recording ([docs/luci.md](docs/luci.md)).
-
-## Features
-
-- **The algorithm of the original:** delay baselines with EWMA, bufferbloat detection, and the states Running, Idle and Stall. Also the replacement of a reflector that misses too many replies, and the compensation for the serialization delay.
-- **One process for all links**, in one static binary. Netlink sets the CAKE bandwidth: no new process for each change.
-- **One-way delays with ICMP timestamps** in the program (`ping_method: icmp-timestamp`), without an external pinger. A queue in one direction decreases only the rate of that direction.
-- **Link modes** `latency`, `balanced` (default), `bandwidth` and `custom`: the trade-off between delay and throughput for each link. The LuCI status page changes the mode while the service runs, for some time or until a change.
-- **Options for 5G links:** `learn_cross_delay` and `repeat_decrease_on_rise` (default off), `stall_recovery_ms` (default on, only with `icmp-timestamp`), and `refractory_on_decrease`, `increase_to_delay_thr` and `auto_max_rate` (set by the link mode). In the mode `latency`, with the default `ping_method` (`icmp`), the behavior stays near the original.
-- **OpenWrt package with a LuCI app:** configuration of all settings and links, and a status page with graphs. From the browser, you can pause the rate control, turn the shaping off, calibrate a link and do a bufferbloat test.
-- **`calibrate`** makes a proposed config from a test session on your link.
-- **Config checks:** a warning for each unknown key, and for each reflector that is known to not reply to ICMP timestamp requests.
-- **Recording and replay** of the controller inputs and decisions, a link simulator, and link emulations for the tests.
-
-On a real 5G link (24 h, 14 sessions, `ping_method: icmp-timestamp`), the delay under load (p50) of cake-autorate-go in the mode `latency` is 7 to 9 ms lower than with the original, and the p99 is up to 41 ms lower. The original gets approximately 20 % more download. The [link modes](docs/configuration.md#link-modes) set this trade-off. `balanced` (the default) gets 5 to 9 Mbit/s more download for approximately 1 to 2 ms more delay (p50). `bandwidth` gets most of the download of the original, with less delay than the original (p50 +4 to +6 ms, against +7 to +9 ms). With the default `ping_method: icmp`, `balanced` is the same as `latency`. On an emulated 5G link, the p95 is approximately 30 to 50 % lower. For the details, the differences from the original and the resource use on a router, see [docs/comparison.md](docs/comparison.md).
-
-## Installation on OpenWrt
-
-The releases have apk packages for OpenWrt 25.12 and later: the program `cake-autorate-go` and the LuCI app `luci-app-cake-autorate-go`. Download the two files of your architecture from the [Releases](https://github.com/megglos/cake-autorate-go/releases) page (for example `aarch64_cortex-a53` for the GL-MT6000, `mips64_octeonplus` for the EdgeRouter 4). On the router:
-
-```bash
-cd /tmp
-apk update
-apk add --allow-untrusted ./cake-autorate-go-*.apk ./luci-app-cake-autorate-go-*.apk
-```
-
-Then:
-
-1. Set up CAKE on the WAN with SQM QoS (`luci-app-sqm`, the LuCI app installs it): queue discipline `cake`, script `piece_of_cake.qos` or `layer_cake.qos`. The rates in SQM are only start values: the service changes them.
-2. In LuCI, open **Network → CAKE Autorate (Go)**, tab **Configuration**. Edit the link `wan` (the package adds it): select the SQM queue in **SQM queue** (the page sets the interfaces), and set the rates. Add a link only for each other WAN. Select **Enabled** in **Service → General**: after the installation, the service is disabled. Then click **Save & Apply**.
-3. Open the tab **Status**. If an interface has no CAKE, the page shows a warning.
-
-For the UCI configuration, the LuCI pages and the build of the packages, see [docs/luci.md](docs/luci.md).
-
-## Installation on other Linux systems
-
-Download the binary for your platform from the [Releases](https://github.com/megglos/cake-autorate-go/releases) page, or build it:
-
-```bash
-go build -o cake-autorate-go .
-GOOS=linux GOARCH=arm64 go build -o cake-autorate-go .   # for ARMv8
-```
-
-Requirements:
-
-- **CAKE** on the download and the upload interface. The program changes only the bandwidth of CAKE: it does not set up CAKE. On a PC, [`scripts/cake-pc.sh`](scripts/cake-pc.sh) sets up CAKE and the IFB interface.
-- **Root privileges**, or `CAP_NET_RAW` and `CAP_NET_ADMIN`: the program sends ICMP pings and sets the CAKE bandwidth through netlink. If netlink is not available, it uses `tc` (iproute2).
-
-On OpenWrt without the package, [`setup.sh`](setup.sh) installs the binary, makes a default config and adds a procd service (see [docs/luci.md](docs/luci.md#without-the-package-setupsh)). Do not use it together with the package: both change the same shapers.
-
-## Configuration
-
-The LuCI app writes the configuration for you. Without LuCI, cake-autorate-go uses one YAML file (default: `/etc/cake-autorate/config.yaml`). Each setting has a default value, thus set only the values that are different for your link. A minimal config:
-
-```yaml
-links:
-  - name: primary
-    download:
-      interface: ifb4wan        # The IFB with CAKE for the download
-      adjust: true
-      min_rate_kbps: 25000
-      base_rate_kbps: 100000
-      max_rate_kbps: 100000
-    upload:
-      interface: wan            # The WAN device with CAKE for the upload
-      adjust: true
-      min_rate_kbps: 5000
-      base_rate_kbps: 35000
-      max_rate_kbps: 35000
-```
-
-```bash
-./cake-autorate-go --defaults                  # show all settings with their defaults
-./cake-autorate-go -config FILE -check-config  # check a config file
-sudo ./cake-autorate-go -config FILE           # run
-```
-
-Set `base_rate_kbps` to the usual speed of your link, `min_rate_kbps` to the lowest bandwidth that you can use, and `max_rate_kbps` to the maximum bandwidth. To measure these values on your link, use calibration ([docs/calibration.md](docs/calibration.md)).
-
-For **LTE and 5G**, use `ping_method: icmp-timestamp`. The settings that gave the best results on a 5G link are in [docs/configuration.md](docs/configuration.md#5g-links).
-
-[docs/configuration.md](docs/configuration.md) has all settings, more than one link, the reflectors, the status file, the control socket and the command-line options.
-
-## Documentation
-
-| Page | Content |
+| Funkcja | Opis |
 |---|---|
-| [docs/luci.md](docs/luci.md) | OpenWrt package and LuCI app: installation, UCI, the LuCI pages, build and tests |
-| [docs/configuration.md](docs/configuration.md) | All settings, 5G links, status file, control socket, command line |
-| [docs/calibration.md](docs/calibration.md) | Measure your link and get a proposed config |
-| [docs/comparison.md](docs/comparison.md) | Differences from the original, delay and throughput, resource use |
-| [docs/recording.md](docs/recording.md) | Record test sessions on a real link |
-| [docs/emulation.md](docs/emulation.md) | Emulate a variable link on a fast connection |
-| [docs/development.md](docs/development.md) | Structure of the code, tests, simulator and tools |
+| Backend RouterOS | Liczniki `rx-byte`/`tx-byte` interfejsu (domyślnie `ether1`, co 500 ms) i zapis `max-limit=UL/DL` simple queue (domyślnie `wan`) jednym poleceniem. Dwa połączenia API (odczyt / zapis), deadline na każde wywołanie, ponowne łączenie. |
+| Krok i ogranicznik zapisów | Limit jest wielokrotnością kroku (DL 20M, UL 5M). W dół od razu do wartości zaokrąglonej w dół (kilka kroków naraz), ale nie częściej niż co `min_write_interval_s`. W górę o jeden krok, tylko przy wysokim obciążeniu, nie częściej niż co `up_interval_s` od ostatniej zmiany kierunku. |
+| Obciążenie względem faktycznego limitu | Algorytm liczy obciążenie względem ustawionego limitu, a nie własnej stawki; jego stawka jest najwyżej krok powyżej limitu. Błąd zapisu = brak zmiany. |
+| Bramka „aktywne łącze” | Zapis tylko, gdy aktywna trasa `0.0.0.0/0` wychodzi przez `gate_interface` (`immediate-gw` = `…%ether1`). Po przełączeniu na TP-Link — wstrzymanie (limit ustawia `wan-monitor`). Po powrocie LTE: odczekanie `resume_delay_s`, przejęcie bieżącego limitu, reset bazowych opóźnień. Zmiana limitu przez inny program jest wykrywana i przejmowana. |
+| `dry_run` | Zamiast zapisu log `DRY: … max-limit=…`, zapis uznawany za udany. Uwaga: realny limit się nie zmienia, więc obciążenie względem symulowanego limitu jest zaniżone — tryb do oceny decyzji i liczby zapisów, nie przepustowości. |
+| MTU z YAML | `mtu_dl`/`mtu_ul` zamiast odczytu z sysfs. |
+| Nagrywanie | Upstreamowe `record_dir`/`--record` + zdarzenia `ros_sync` (bramka, limit na kolejce) i `ros_write` (zapis + wynik). |
+| `replay` | Porównanie trybów offline na nagraniu (patrz niżej). |
+| Obraz | `Dockerfile` (kompilacja krzyżowa, obraz `alpine`), workflow [image.yml](.github/workflows/image.yml) → `ghcr.io/main-takesoft/cake-autorate-ros`. |
 
-## Status
+Nowy kod jest w plikach `ros_*.go`. W plikach upstreamu tylko krótkie haki z komentarzem `// ROS:`:
 
-This is an **experimental** project. The core algorithm comes from the original cake-autorate, with some changes. The larger changes for 5G links (see [5G links](docs/configuration.md#5g-links)) are options. The default link mode `balanced` turns on only `refractory_on_decrease`, and only with `icmp-timestamp`; the mode `latency` turns it off. The tests are emulations, a simulator and test sessions on one 5G link. The program is not yet tested much in daily use. Use it at your own risk and report problems as issues.
+| Plik | Hak |
+|---|---|
+| `core.go` | pole `ros`; `rosFlush` po `HandleRate`/`HandlePing`; obciążenie względem `loadBaseKbps`; `applyRate` nie woła `SetRate` w trybie ROS |
+| `config.go` | pole `RouterOS` (`routeros:`), wywołanie `finishRouterOS` w `LoadConfig` |
+| `controller.go` | pole `ros`, `initROS` w `NewLinkController`, monitor przez API, zdarzenia ROS w pętli, `rosStop`, `SetRate`/`InvalidateShaper` bez shapera |
+| `main.go` | podkomenda `replay`; bez reguł `ip rule` (pinner) w trybie ROS |
 
-## License
+Usunięte: workflowy OpenWrt/release upstreamu (`openwrt.yml`, `package.yml`, `release.yml`). `build.yml` (testy) zostaje.
 
-This project has the GNU General Public License v2.0. See [LICENSE](LICENSE).
+## Konfiguracja
 
-This is a derivative work of [cake-autorate](https://github.com/lynxthecat/cake-autorate), which also has the GPL-2.0 license.
+Jeden plik YAML z mountu: `/data/config.yaml`. Przykład: [config.ros.example.yaml](config.ros.example.yaml). Sekcja `routeros:` włącza tryb RouterOS (dokładnie jedno łącze, bez `control_socket` i `unshaped`); `min/base/max_rate_kbps` muszą być wielokrotnościami kroku. Hasło API: `password_env` (zmienna środowiskowa kontenera) albo `password_file` — nigdy w repo.
+
+Sprawdzenie pliku: `cake-autorate-ros -config /data/config.yaml -check-config`.
+
+## Obraz
+
+Budowany w GitHub Actions przy pushu na `main`, tagu `v*` albo ręcznie (`workflow_dispatch`, opcjonalnie też amd64):
+
+```
+ghcr.io/main-takesoft/cake-autorate-ros:latest
+ghcr.io/main-takesoft/cake-autorate-ros:sha-<7 znaków>
+ghcr.io/main-takesoft/cake-autorate-ros:<wersja>      # z tagu vX.Y.Z
+```
+
+Po pierwszym buildzie pakiet w ghcr.io jest prywatny — ustawić **Public** w ustawieniach pakietu (Package settings → Change visibility).
+
+## RouterOS (wykonuje administrator routera)
+
+Szkic — do sprawdzenia składni na 7.2x:
+
+```
+# konto i API tylko z adresu kontenera
+/user group add name=autorate policy=read,write,api
+/user add name=autorate group=autorate address=172.17.0.2/32 password=...
+/ip service set api address=172.17.0.2/32 disabled=no
+# + reguła input tcp 8728 z 172.17.0.2 (przed regułą blokującą zarządzanie)
+
+# kontener
+/container envs add list=autorate key=ROS_PASSWORD value=...
+/container mounts add list=autorate-dane src=usb-kontenery/autorate-dane dst=/data
+/container add remote-image=ghcr.io/main-takesoft/cake-autorate-ros:latest \
+    interface=veth-kontenery root-dir=usb-kontenery/autorate envlist=autorate \
+    mountlists=autorate-dane logging=yes start-on-boot=yes name=autorate
+```
+
+(Na starszych 7.x: `envs name=`, `mounts name=`, `/container add envlist=… mounts=…`.) Czy RouterOS przyjmuje `remote-image=ghcr.io/…` bez zmiany `registry-url` — do sprawdzenia; w razie problemu obraz na docker.io.
+
+Kontener potrzebuje surowych gniazd ICMP (pinger) — w RouterOS działa jako root. Pingi z kontenera muszą przechodzić przez kolejkę `wan` (jej `target`), inaczej nie widzą kolejki.
+
+## Porównanie trybów offline
+
+```
+cake-autorate-ros replay -modes latency,balanced,bandwidth /data/rec/cake-autorate-*.jsonl.gz
+cake-autorate-ros replay -config inny.yaml -modes config plik.jsonl.gz   # inne kroki/interwały
+```
+
+Dla każdego pliku: wiersz `recorded` (faktyczne zapisy) i po wierszu na tryb: liczba zapisów, zapisy/h, w dół/w górę, średni limit DL/UL ważony czasem, min/max DL. **To porównanie kontrfaktyczne**: pingi i ruch w nagraniu powstały pod faktycznym limitem, więc pokazuje kierunek decyzji i liczbę zapisów każdego trybu, nie opóźnienie, jakie by dał. Uruchamiać na Linuksie (upstream nie buduje się na Windows) albo w kontenerze: `/container shell autorate`.
+
+## Rozwój
+
+```
+go vet ./... && go test ./...      # Linux (testy upstreamu wymagają Linuksa)
+```
+
+Testy części RouterOS: `ros_step_test.go` (krok, ogranicznik, bramka, błąd zapisu, nagranie i replay).

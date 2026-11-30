@@ -68,6 +68,9 @@ type LinkController struct {
 	pingerCancel context.CancelFunc
 	// pingerDone is closed when all pingers of the running set have stopped.
 	pingerDone chan struct{}
+
+	// ros is the RouterOS side, or nil (ROS: ros_link.go).
+	ros *rosLink
 }
 
 // NewLinkController creates a new LinkController for a single WAN link.
@@ -84,6 +87,10 @@ func NewLinkController(link *LinkConfig, cfg *Config, shaper *Shaper, recorder *
 		ctrlCh:    make(chan *ctrlCmd),
 		pingCh:    make(chan PingResult, 100),
 		rateCh:    make(chan RateStats, 10),
+	}
+	if cfg.RouterOS != nil { // ROS: ros_link.go
+		c.initROS(recorder)
+		return c
 	}
 	c.core = NewRecordingCore(link, cfg,
 		readInterfaceMTU(link.Download.Interface, logger),
@@ -109,7 +116,11 @@ func (c *LinkController) Run(ctx context.Context) error {
 	c.core.Start(time.Now())
 
 	// Start monitor
-	go c.monitor.Run(ctx, c.rateCh)
+	if c.ros != nil { // ROS: counters through the API (ros_link.go)
+		go c.ros.run(ctx, c.rateCh)
+	} else {
+		go c.monitor.Run(ctx, c.rateCh)
+	}
 
 	// Start pingers
 	c.StartPingers()
@@ -155,6 +166,9 @@ func (c *LinkController) loop(ctx context.Context, healthC, statusC <-chan time.
 
 		case result := <-c.pingCh:
 			c.core.HandlePing(result)
+
+		case ev := <-c.rosEvents(): // ROS: ros_link.go
+			c.handleROSEvent(ev)
 
 		case <-statusC:
 			c.publishStatus()
@@ -536,6 +550,7 @@ func (c *LinkController) stop(now time.Time) {
 		c.logger.Errorf("[%s] turning the shaping on before the stop (try %d of %d): %v", c.name, try, stopShapeTries, err)
 		time.Sleep(stopShapeWait)
 	}
+	c.rosStop() // ROS: ros_link.go
 	c.StopPingers()
 	c.logger.Infof("[%s] controller stopped", c.name)
 }
@@ -581,6 +596,9 @@ func (c *LinkController) StopPingers() {
 
 // SetRate implements Actuator.
 func (c *LinkController) SetRate(dir Direction, rateKbps int) {
+	if c.shaper == nil {
+		return // ROS: no shaper on this host
+	}
 	if err := c.shaper.SetRate(c.link.DirConfig(dir).Interface, rateKbps); err != nil {
 		c.logger.Errorf("[%s] [%s] setting rate to %d kbps: %v", c.name, dir, rateKbps, err)
 		c.rateErr = fmt.Errorf("setting the rate of %s to %d kbps: %w", dir, rateKbps, err)
@@ -589,6 +607,9 @@ func (c *LinkController) SetRate(dir Direction, rateKbps int) {
 
 // InvalidateShaper implements Actuator.
 func (c *LinkController) InvalidateShaper() {
+	if c.shaper == nil {
+		return // ROS: no shaper on this host
+	}
 	c.shaper.InvalidateCache(c.link.Download.Interface)
 	c.shaper.InvalidateCache(c.link.Upload.Interface)
 }

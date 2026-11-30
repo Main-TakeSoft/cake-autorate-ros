@@ -1,0 +1,352 @@
+// SPDX-License-Identifier: GPL-2.0
+//
+// This file is part of cake-autorate-ros, a fork of cake-autorate-go
+// (https://github.com/megglos/cake-autorate-go), itself a Go rewrite of
+// cake-autorate (https://github.com/lynxthecat/cake-autorate).
+// Licensed under GPL-2.0
+
+package main
+
+import (
+	"bufio"
+	"compress/gzip"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"time"
+)
+
+// runReplay is the command "replay": it sends the inputs of a recording of
+// the RouterOS mode to a new Core for each mode, and prints how the limit
+// would change (writes, mean limit).
+//
+// The comparison is counterfactual: the pings and the throughput in the
+// recording come from the real limit. Thus it shows the number of writes
+// and the direction of the decisions of each mode, not the delay that each
+// mode would give.
+func runReplay(args []string) int {
+	fs := flag.NewFlagSet("replay", flag.ContinueOnError)
+	modes := fs.String("modes", "latency,balanced,bandwidth", "comma-separated link modes; \"config\" is the mode of the config")
+	configPath := fs.String("config", "", "use this config (links and routeros) instead of the config in the recording")
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "usage: %s replay [-modes M1,M2] [-config FILE] RECORDING.jsonl[.gz]...\n", os.Args[0])
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() == 0 {
+		fs.Usage()
+		return 2
+	}
+	var override *Config
+	if *configPath != "" {
+		c, err := LoadConfig(*configPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		override = c
+	}
+	modeList := strings.Split(*modes, ",")
+	for _, m := range modeList {
+		if m == "config" {
+			continue
+		}
+		if _, err := parseLinkMode(m); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 2
+		}
+	}
+
+	code := 0
+	for _, path := range fs.Args() {
+		fmt.Printf("%s\n", path)
+		fmt.Printf("  %-10s %8s %7s %6s %6s %6s %12s %12s %9s %9s\n",
+			"mode", "hours", "writes", "w/h", "down", "up", "mean dl", "mean ul", "dl min", "dl max")
+		rec, err := replayROSRecorded(path, override)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %s: %v\n", path, err)
+			code = 1
+			continue
+		}
+		rec.print("recorded")
+		for _, m := range modeList {
+			res, err := replayROS(path, override, m)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %s: %v\n", path, err)
+				code = 1
+				break
+			}
+			res.print(m)
+		}
+	}
+	return code
+}
+
+// replayStats are the results of a replay.
+type replayStats struct {
+	hours            float64
+	writes, failed   int
+	down, up         int
+	sumDl, sumUl     float64 // kbps × seconds, while the limit is known
+	knownS           float64
+	minDl, maxDl     int
+	lastT            int64
+	lastDl, lastUl   int
+	lastKnownApplied bool
+}
+
+func (s *replayStats) advance(t int64) {
+	if s.lastKnownApplied && t > s.lastT {
+		dt := float64(t-s.lastT) / 1e6
+		s.sumDl += float64(s.lastDl) * dt
+		s.sumUl += float64(s.lastUl) * dt
+		s.knownS += dt
+	}
+	s.lastT = t
+}
+
+func (s *replayStats) observe(dl, ul int) {
+	s.lastDl, s.lastUl = dl, ul
+	s.lastKnownApplied = dl > 0
+	if dl > 0 {
+		if s.minDl == 0 || dl < s.minDl {
+			s.minDl = dl
+		}
+		if dl > s.maxDl {
+			s.maxDl = dl
+		}
+	}
+}
+
+func (s *replayStats) print(name string) {
+	mean := func(sum float64) string {
+		if s.knownS == 0 {
+			return "-"
+		}
+		return fmt.Sprintf("%.0f", sum/s.knownS/1000) + "M"
+	}
+	wph := 0.0
+	if s.hours > 0 {
+		wph = float64(s.writes) / s.hours
+	}
+	writes := fmt.Sprint(s.writes)
+	if s.failed > 0 {
+		writes += fmt.Sprintf("(-%d)", s.failed)
+	}
+	fmt.Printf("  %-10s %8.2f %7s %6.0f %6d %6d %12s %12s %8dM %8dM\n",
+		name, s.hours, writes, wph, s.down, s.up, mean(s.sumDl), mean(s.sumUl), s.minDl/1000, s.maxDl/1000)
+}
+
+// replayEvent has the fields of all event types.
+type replayEvent struct {
+	T           int64     `json:"t"`
+	Type        string    `json:"type"`
+	Link        string    `json:"link"`
+	Reflector   string    `json:"reflector"`
+	RTTUs       int64     `json:"rtt_us"`
+	Timeout     bool      `json:"timeout"`
+	DlOWDUs     *int64    `json:"dl_owd_us"`
+	UlOWDUs     *int64    `json:"ul_owd_us"`
+	ReflectorUs int64     `json:"reflector_us"`
+	DlKbps      float64   `json:"dl_kbps"`
+	UlKbps      float64   `json:"ul_kbps"`
+	Dir         Direction `json:"dir"`
+	RateKbps    int       `json:"rate_kbps"`
+	Paused      bool      `json:"paused"`
+	On          bool      `json:"on"`
+	Mode        LinkMode  `json:"mode"`
+	Open        bool      `json:"open"`
+	Reset       bool      `json:"reset"`
+	OK          bool      `json:"ok"`
+}
+
+// readReplay opens a recording and calls fn for each event after the
+// header.
+func readReplay(path string, fn func(header *recHeaderEvent, start time.Time, ev *replayEvent) error) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	var r io.Reader = f
+	if strings.HasSuffix(path, ".gz") {
+		gz, err := gzip.NewReader(f)
+		if err != nil {
+			return err
+		}
+		defer gz.Close()
+		r = gz
+	}
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 1024*1024), 16*1024*1024)
+	if !sc.Scan() {
+		return fmt.Errorf("empty recording")
+	}
+	var header recHeaderEvent
+	if err := json.Unmarshal(sc.Bytes(), &header); err != nil {
+		return fmt.Errorf("header: %w", err)
+	}
+	start, err := time.Parse(time.RFC3339Nano, header.Start)
+	if err != nil {
+		return fmt.Errorf("header: %w", err)
+	}
+	for sc.Scan() {
+		var ev replayEvent
+		if err := json.Unmarshal(sc.Bytes(), &ev); err != nil {
+			// A recording that stopped in a power cut can end with a
+			// partial line.
+			break
+		}
+		if err := fn(&header, start, &ev); err != nil {
+			return err
+		}
+	}
+	// An unexpected EOF of a gzip member: the end of a damaged file.
+	if err := sc.Err(); err != nil && err != io.ErrUnexpectedEOF {
+		return err
+	}
+	return nil
+}
+
+// replayROSRecorded returns the statistics of the real writes in a
+// recording.
+func replayROSRecorded(path string, override *Config) (*replayStats, error) {
+	st := &replayStats{}
+	var first, last int64 = -1, 0
+	err := readReplay(path, func(_ *recHeaderEvent, _ time.Time, ev *replayEvent) error {
+		if first < 0 {
+			first = ev.T
+		}
+		last = ev.T
+		st.advance(ev.T)
+		switch ev.Type {
+		case recROSSync:
+			if ev.DlKbps > 0 {
+				st.observe(int(ev.DlKbps), int(ev.UlKbps))
+			}
+		case recROSWrite:
+			st.writes++
+			if !ev.OK {
+				st.failed++
+				break
+			}
+			if int(ev.DlKbps) < st.lastDl || int(ev.UlKbps) < st.lastUl {
+				st.down++
+			} else {
+				st.up++
+			}
+			st.observe(int(ev.DlKbps), int(ev.UlKbps))
+		}
+		return nil
+	})
+	if first >= 0 {
+		st.hours = float64(last-first) / 3.6e9
+	}
+	return st, err
+}
+
+// replayActor is the actuator of a replay: each write succeeds.
+type replayActor struct{}
+
+func (replayActor) SetRate(Direction, int) {}
+func (replayActor) StartPingers()          {}
+func (replayActor) StopPingers()           {}
+func (replayActor) InvalidateShaper()      {}
+func (replayActor) SetLimit(int, int) bool { return true }
+
+// replayROS replays a recording with a mode ("config": the mode of the
+// config).
+func replayROS(path string, override *Config, mode string) (*replayStats, error) {
+	st := &replayStats{}
+	var core *Core
+	var linkName string
+	var first, last int64 = -1, 0
+	logger := NewDiscardLogger()
+	defer logger.Close()
+
+	err := readReplay(path, func(header *recHeaderEvent, start time.Time, ev *replayEvent) error {
+		if core == nil {
+			cfg := header.Config
+			if override != nil {
+				cfg = override
+			}
+			if cfg == nil || cfg.RouterOS == nil || len(cfg.Links) != 1 {
+				return fmt.Errorf("the config has no routeros section or not one link (use -config)")
+			}
+			// Copy: each replay gets its own link and Core.
+			link := cfg.Links[0]
+			if mode != "config" {
+				m := mode
+				link.Mode = &m
+			}
+			lcfg := cfg.ForLink(&link)
+			linkName = header.Config.Links[0].Name
+			core = NewCore(&link, lcfg, cfg.RouterOS.MTUDl, cfg.RouterOS.MTUUl, replayActor{}, logger)
+			core.EnableROS(cfg.RouterOS)
+		}
+		if ev.Link != "" && ev.Link != linkName {
+			return nil
+		}
+		if first < 0 {
+			first = ev.T
+		}
+		last = ev.T
+		st.advance(ev.T)
+		ts := start.Add(time.Duration(ev.T) * time.Microsecond)
+		before := core.ros.writes
+		beforeFailed := core.ros.failed
+		beforeDown, beforeUp := core.ros.downWrites, core.ros.upWrites
+		switch ev.Type {
+		case recStart:
+			core.Start(ts)
+		case recPing:
+			p := PingResult{
+				Reflector: ev.Reflector,
+				RTT:       time.Duration(ev.RTTUs) * time.Microsecond,
+				Timestamp: ts,
+				Timeout:   ev.Timeout,
+			}
+			if ev.DlOWDUs != nil && ev.UlOWDUs != nil {
+				p.OWD = true
+				p.DlOWD = time.Duration(*ev.DlOWDUs) * time.Microsecond
+				p.UlOWD = time.Duration(*ev.UlOWDUs) * time.Microsecond
+				p.ReflectorTime = time.Duration(ev.ReflectorUs) * time.Microsecond
+			}
+			core.HandlePing(p)
+		case recRate:
+			core.HandleRate(RateStats{DlRateKbps: ev.DlKbps, UlRateKbps: ev.UlKbps, Timestamp: ts})
+		case recReflectorReset:
+			core.ResetReflector(ev.Reflector, ts)
+		case recPause:
+			core.SetPaused(ev.Dir, ev.Paused)
+		case recMode:
+			if mode == "config" {
+				core.SetMode(ev.Mode)
+			}
+		case recROSSync:
+			// A limit from another program (or after the gate): the
+			// replay takes it over only at the start and at the gate.
+			// Other limits came from the real writes.
+			dl, ul := int(ev.DlKbps), int(ev.UlKbps)
+			if !ev.Reset && core.ros.known && ev.Open && core.ros.open {
+				dl, ul = 0, 0
+			}
+			core.ROSSync(ev.Open, dl, ul, ev.Reset, ts)
+		}
+		st.writes += core.ros.writes - before
+		st.failed += core.ros.failed - beforeFailed
+		st.down += core.ros.downWrites - beforeDown
+		st.up += core.ros.upWrites - beforeUp
+		st.observe(core.ROSApplied())
+		return nil
+	})
+	if first >= 0 {
+		st.hours = float64(last-first) / 3.6e9
+	}
+	return st, err
+}

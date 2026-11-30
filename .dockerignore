@@ -1,0 +1,7 @@
+.git
+.github
+docs
+openwrt
+scripts
+testdata
+*_test.go

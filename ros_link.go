@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: GPL-2.0
+//
+// This file is part of cake-autorate-ros, a fork of cake-autorate-go
+// (https://github.com/megglos/cake-autorate-go), itself a Go rewrite of
+// cake-autorate (https://github.com/lynxthecat/cake-autorate).
+// Licensed under GPL-2.0
+
+package main
+
+import (
+	"context"
+	"time"
+)
+
+type rosEventKind int
+
+const (
+	// rosEvSync: the gate state and (if dl > 0) the limit on the queue.
+	rosEvSync rosEventKind = iota
+	// rosEvObserve: the limit on the queue, read while the gate is open.
+	rosEvObserve
+)
+
+type rosEvent struct {
+	kind   rosEventKind
+	open   bool
+	dl, ul int
+	reset  bool
+	at     time.Time
+}
+
+// rosLink is the RouterOS side of a LinkController: a goroutine that reads
+// the counters and the gate (readAPI), and the writes of the limit from the
+// goroutine of the controller (writeAPI).
+type rosLink struct {
+	cfg    *RouterOSConfig
+	name   string
+	logger *Logger
+
+	readAPI  rosAPI
+	writeAPI rosAPI
+	events   chan rosEvent
+
+	// Only the goroutine of the controller uses these.
+	queueID     string
+	lastWriteAt time.Time
+
+	// Only the goroutine of run uses these.
+	started   bool
+	gateOpen  bool
+	lteSince  time.Time
+	errLogged time.Time
+	failing   bool
+}
+
+func newROSLink(cfg *RouterOSConfig, name string, logger *Logger) *rosLink {
+	return &rosLink{
+		cfg:      cfg,
+		name:     name,
+		logger:   logger,
+		readAPI:  newROSConn(cfg, "read", logger),
+		writeAPI: newROSConn(cfg, "write", logger),
+		events:   make(chan rosEvent, 10),
+	}
+}
+
+// logErr logs a read error: the first one, then at most each minute.
+func (r *rosLink) logErr(now time.Time, format string, args ...any) {
+	if !r.failing || now.Sub(r.errLogged) >= time.Minute {
+		r.logger.Errorf("[%s] routeros: "+format, append([]any{r.name}, args...)...)
+		r.errLogged = now
+	}
+	r.failing = true
+}
+
+func (r *rosLink) ok() {
+	if r.failing {
+		r.logger.Infof("[%s] routeros: reads work again", r.name)
+		r.failing = false
+	}
+}
+
+func (r *rosLink) send(ctx context.Context, ev rosEvent) {
+	select {
+	case r.events <- ev:
+	case <-ctx.Done():
+	}
+}
+
+// run reads the counters of the interface and sends the throughput to
+// rateCh. Each gate_interval_s, it checks the gate. It ends with ctx.
+func (r *rosLink) run(ctx context.Context, rateCh chan<- RateStats) {
+	defer r.readAPI.Close()
+	interval := time.Duration(r.cfg.CountersIntervalMs) * time.Millisecond
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	var prevRx, prevTx int64
+	var prevT, nextGate time.Time
+	havePrev := false
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		now := time.Now()
+		if !now.Before(nextGate) {
+			nextGate = now.Add(secondsDur(r.cfg.GateIntervalS))
+			r.checkGate(ctx, now)
+		}
+		t := time.Now()
+		rx, tx, err := rosReadCounters(r.readAPI, r.cfg.Interface)
+		if err != nil {
+			r.logErr(t, "reading counters of %s: %v", r.cfg.Interface, err)
+			havePrev = false
+			continue
+		}
+		r.ok()
+		if havePrev && rx >= prevRx && tx >= prevTx {
+			el := t.Sub(prevT).Seconds()
+			if el > 0 {
+				stats := RateStats{
+					DlRateKbps: float64(rx-prevRx) * 8 / 1000 / el,
+					UlRateKbps: float64(tx-prevTx) * 8 / 1000 / el,
+					Timestamp:  t,
+				}
+				select {
+				case rateCh <- stats:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+		prevRx, prevTx, prevT, havePrev = rx, tx, t, true
+	}
+}
+
+// checkGate reads the active default route and, if needed, the limit of
+// the queue, and sends the events of the gate.
+func (r *rosLink) checkGate(ctx context.Context, now time.Time) {
+	iface, err := rosActiveInterface(r.readAPI)
+	if err != nil {
+		r.logErr(now, "reading the default route: %v", err)
+		return
+	}
+	active := iface == r.cfg.GateInterface
+	readQueue := func() (int, int, bool) {
+		_, dl, ul, err := rosReadQueue(r.readAPI, r.cfg.Queue)
+		if err != nil {
+			r.logErr(now, "reading queue %s: %v", r.cfg.Queue, err)
+			return 0, 0, false
+		}
+		return dl, ul, true
+	}
+
+	switch {
+	case !r.started:
+		if active {
+			dl, ul, ok := readQueue()
+			if !ok {
+				return
+			}
+			r.gateOpen = true
+			r.send(ctx, rosEvent{kind: rosEvSync, open: true, dl: dl, ul: ul, at: now})
+		} else {
+			r.logger.Infof("[%s] routeros: the active default route goes through %q, not %q: no writes", r.name, iface, r.cfg.GateInterface)
+			r.gateOpen = false
+			r.send(ctx, rosEvent{kind: rosEvSync, open: false, at: now})
+		}
+		r.started = true
+
+	case r.gateOpen && !active:
+		r.logger.Infof("[%s] routeros: the active default route goes through %q, not %q: no writes", r.name, iface, r.cfg.GateInterface)
+		r.gateOpen = false
+		r.lteSince = time.Time{}
+		r.send(ctx, rosEvent{kind: rosEvSync, open: false, at: now})
+
+	case !r.gateOpen && active:
+		if r.lteSince.IsZero() {
+			r.lteSince = now
+			r.logger.Infof("[%s] routeros: %s is active again, writes in %.0fs", r.name, r.cfg.GateInterface, r.cfg.ResumeDelayS)
+		}
+		if now.Sub(r.lteSince) < secondsDur(r.cfg.ResumeDelayS) {
+			return
+		}
+		dl, ul, ok := readQueue()
+		if !ok {
+			return
+		}
+		r.gateOpen = true
+		r.lteSince = time.Time{}
+		r.send(ctx, rosEvent{kind: rosEvSync, open: true, dl: dl, ul: ul, reset: true, at: now})
+
+	case !r.gateOpen && !active:
+		r.lteSince = time.Time{}
+
+	default: // open and active
+		dl, ul, ok := readQueue()
+		if !ok {
+			return
+		}
+		r.send(ctx, rosEvent{kind: rosEvObserve, dl: dl, ul: ul, at: now})
+	}
+}
+
+// initROS sets up a LinkController for a RouterOS queue: no CAKE and no
+// sysfs on this host. NewLinkController calls it.
+func (c *LinkController) initROS(recorder *Recorder) {
+	r := c.cfg.RouterOS
+	c.shaper = nil
+	c.monitor = nil
+	c.ros = newROSLink(r, c.name, c.logger)
+	c.core = NewRecordingCore(c.link, c.cfg, r.MTUDl, r.MTUUl, c, recorder, c.logger)
+	c.core.Core().EnableROS(r)
+	mode := "writes"
+	if r.DryRun {
+		mode = "DRY RUN (no writes)"
+	}
+	c.logger.Infof("[%s] routeros: %s, queue %s, interface %s, gate %s, steps %d/%d kbps, %s",
+		c.name, r.Address, r.Queue, r.Interface, r.GateInterface, r.DlStepKbps, r.UlStepKbps, mode)
+}
+
+// rosEvents returns the channel of the RouterOS events (nil without
+// RouterOS: a nil channel never receives).
+func (c *LinkController) rosEvents() <-chan rosEvent {
+	if c.ros == nil {
+		return nil
+	}
+	return c.ros.events
+}
+
+func (c *LinkController) handleROSEvent(ev rosEvent) {
+	switch ev.kind {
+	case rosEvSync:
+		c.core.ROSSync(ev.open, ev.dl, ev.ul, ev.reset, ev.at)
+	case rosEvObserve:
+		dl, ul := c.core.Core().ROSApplied()
+		if dl == ev.dl && ul == ev.ul {
+			return
+		}
+		if c.ros.cfg.DryRun {
+			c.logger.Debugf("[%s] routeros: DRY: queue %d/%d kbps, simulated %d/%d kbps", c.name, ev.dl, ev.ul, dl, ul)
+			return
+		}
+		// A read near a write can show the limit before the write.
+		if ev.at.Before(c.ros.lastWriteAt.Add(time.Second)) {
+			return
+		}
+		c.logger.Infof("[%s] routeros: another program changed the limit: %d/%d kbps (dl/ul), takes it over", c.name, ev.dl, ev.ul)
+		c.core.ROSSync(true, ev.dl, ev.ul, false, ev.at)
+	}
+}
+
+// SetLimit implements LimitActuator. Only the goroutine of Run calls it.
+func (c *LinkController) SetLimit(dlKbps, ulKbps int) bool {
+	r := c.ros
+	if r == nil {
+		return false
+	}
+	ml := formatMaxLimit(dlKbps, ulKbps)
+	if r.cfg.DryRun {
+		c.logger.Infof("[%s] routeros: DRY: /queue simple set %s max-limit=%s", c.name, r.cfg.Queue, ml)
+		return true
+	}
+	defer func() { r.lastWriteAt = time.Now() }()
+	if r.queueID == "" {
+		id, _, _, err := rosReadQueue(r.writeAPI, r.cfg.Queue)
+		if err != nil {
+			c.logger.Errorf("[%s] routeros: finding queue %s: %v", c.name, r.cfg.Queue, err)
+			return false
+		}
+		r.queueID = id
+	}
+	if _, err := r.writeAPI.Run("/queue/simple/set", "=.id="+r.queueID, "=max-limit="+ml); err != nil {
+		c.logger.Errorf("[%s] routeros: setting max-limit=%s: %v", c.name, ml, err)
+		r.queueID = ""
+		return false
+	}
+	return true
+}
+
+// rosStop sets the stop limit (if configured) at a normal stop, while the
+// gate is open.
+func (c *LinkController) rosStop() {
+	r := c.ros
+	if r == nil {
+		return
+	}
+	defer r.writeAPI.Close()
+	s := c.core.Core().ros
+	if r.cfg.StopDlKbps == 0 || !s.open || !s.known {
+		return
+	}
+	if c.SetLimit(r.cfg.StopDlKbps, r.cfg.StopUlKbps) {
+		c.logger.Infof("[%s] routeros: stop limit %d/%d kbps (dl/ul) set", c.name, r.cfg.StopDlKbps, r.cfg.StopUlKbps)
+	}
+}

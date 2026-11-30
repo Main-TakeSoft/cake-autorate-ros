@@ -150,6 +150,8 @@ type Core struct {
 	rateSeen bool
 	// mode is the current link mode (see LinkMode).
 	mode LinkMode
+	// ros is the stepper of a RouterOS queue, or nil (ROS: ros_step.go).
+	ros *rosState
 }
 
 // NewCore creates a Core. dlMTU and ulMTU are the MTUs of the interfaces.
@@ -358,6 +360,7 @@ func (c *Core) reapplyUnshaped(now time.Time) {
 
 // HandleRate processes a sample of the measured throughput.
 func (c *Core) HandleRate(stats RateStats) {
+	defer c.rosFlush(stats.Timestamp) // ROS: ros_step.go
 	c.rateSeen = true
 	c.reapplyUnshaped(stats.Timestamp)
 	c.dl.achievedKbps = stats.DlRateKbps
@@ -369,11 +372,12 @@ func (c *Core) HandleRate(stats RateStats) {
 	}
 
 	// Update load percentages
-	if c.dl.shaperRateKbps > 0 {
-		c.dl.loadPercent = stats.DlRateKbps / c.dl.shaperRateKbps
+	// ROS: against the applied limit with the stepper (ros_step.go).
+	if b := c.loadBaseKbps(DL); b > 0 {
+		c.dl.loadPercent = stats.DlRateKbps / b
 	}
-	if c.ul.shaperRateKbps > 0 {
-		c.ul.loadPercent = stats.UlRateKbps / c.ul.shaperRateKbps
+	if b := c.loadBaseKbps(UL); b > 0 {
+		c.ul.loadPercent = stats.UlRateKbps / b
 	}
 	// A throughput sample at low load between two ping replies is also a
 	// break of the time at the maximum (AutoMaxRate). So is a sample in
@@ -436,6 +440,7 @@ func (c *Core) HandleRate(stats RateStats) {
 
 // HandlePing processes a ping reply or timeout.
 func (c *Core) HandlePing(result PingResult) {
+	defer c.rosFlush(result.Timestamp) // ROS: ros_step.go
 	if c.state != StateRunning {
 		return
 	}
@@ -879,6 +884,9 @@ func (c *Core) applyRate(dir Direction) {
 	}
 	if ds.paused || !c.link.DirConfig(dir).Adjust {
 		return
+	}
+	if c.ros != nil {
+		return // ROS: the stepper writes the limit (ros_step.go)
 	}
 	rate := int(math.Round(ds.shaperRateKbps))
 	if rate != ds.lastRequestedKbps {
