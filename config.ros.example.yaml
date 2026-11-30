@@ -53,6 +53,11 @@ routeros:
   up_interval_s: 45            # +1 krok nie częściej niż co tyle s od zmiany kierunku
   up_only_high_load: true
   down_hysteresis_kbps: 0      # np. 5000: nie schodź o krok przy drobnym spadku
+  # Spadek z powodu bufferbloat tylko przy obciążeniu kierunku >= progu
+  # (szczyt z ostatnich down_load_window_s względem limitu). Na LTE opóźnienie
+  # skacze też bez ruchu - to nie bufor. 0 = wyłączone (jak w oryginale).
+  down_min_load_pct: 50
+  down_load_window_s: 5
 
   gate_interface: ether1       # zapis tylko, gdy aktywna trasa domyślna wychodzi przez ether1
   gate_interval_s: 5

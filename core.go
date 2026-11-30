@@ -360,7 +360,7 @@ func (c *Core) reapplyUnshaped(now time.Time) {
 
 // HandleRate processes a sample of the measured throughput.
 func (c *Core) HandleRate(stats RateStats) {
-	defer c.rosFlush(stats.Timestamp) // ROS: ros_step.go
+	defer c.rosAfterRate(stats) // ROS: ros_step.go
 	c.rateSeen = true
 	c.reapplyUnshaped(stats.Timestamp)
 	c.dl.achievedKbps = stats.DlRateKbps

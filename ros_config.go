@@ -56,6 +56,12 @@ type RouterOSConfig struct {
 	// DownHysteresisKbps: a decrease only when the rate of the algorithm is
 	// this much below the applied limit.
 	DownHysteresisKbps int `yaml:"down_hysteresis_kbps" json:"down_hysteresis_kbps"`
+	// DownMinLoadPct: a decrease on bufferbloat only when the load of the
+	// direction (the peak throughput in the last DownLoadWindowS, against
+	// the applied limit) is at least this percentage. 0: always. On LTE,
+	// the delay also jumps without traffic: this is not a queue.
+	DownMinLoadPct  float64 `yaml:"down_min_load_pct" json:"down_min_load_pct"`
+	DownLoadWindowS float64 `yaml:"down_load_window_s" json:"down_load_window_s"`
 
 	// Gate: the program writes only while the active default route goes
 	// out through GateInterface.
@@ -111,6 +117,9 @@ func (r *RouterOSConfig) applyDefaults() {
 	if r.UpIntervalS == 0 {
 		r.UpIntervalS = 45
 	}
+	if r.DownLoadWindowS == 0 {
+		r.DownLoadWindowS = 5
+	}
 	if r.GateInterface == "" {
 		r.GateInterface = r.Interface
 	}
@@ -137,6 +146,9 @@ func (r *RouterOSConfig) validate(c *Config) error {
 	}
 	if r.UpIntervalS < r.MinWriteIntervalS {
 		return fmt.Errorf("routeros: up_interval_s must be >= min_write_interval_s")
+	}
+	if r.DownMinLoadPct < 0 || r.DownMinLoadPct > 100 || r.DownLoadWindowS < 0 {
+		return fmt.Errorf("routeros: down_min_load_pct must be 0 to 100, down_load_window_s not negative")
 	}
 	if r.DownHysteresisKbps < 0 {
 		return fmt.Errorf("routeros: down_hysteresis_kbps must not be negative")

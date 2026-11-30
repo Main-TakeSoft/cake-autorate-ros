@@ -45,6 +45,11 @@ type rosState struct {
 	upInterval        time.Duration
 	upOnlyHighLoad    bool
 	downHysteresisKbp float64
+	downMinLoad       float64 // fraction, 0: off
+	downLoadWindow    time.Duration
+
+	// samples are the throughput samples of the last downLoadWindow.
+	samples []rosSample
 
 	// open: the program can write the limit.
 	open bool
@@ -58,6 +63,10 @@ type rosState struct {
 	failed     int
 	downWrites int
 	upWrites   int
+	// held: decreases on bufferbloat that down_min_load_pct held back.
+	held         int
+	heldLoggedAt time.Time
+	heldSinceLog int
 
 	// why collects the causes of the rate changes of each direction since
 	// its last write, for the log of the next write.
@@ -77,6 +86,47 @@ type rosWhy struct {
 	rttPings     int     // pings above the threshold with RTT/2
 	overThr      map[string]int
 	achievedKbps float64 // at the last decrease
+}
+
+type rosSample struct {
+	at     time.Time
+	dl, ul float64
+}
+
+// rosAfterRate keeps the throughput samples for down_min_load_pct, then
+// flushes. Core calls it after each throughput sample (ROS hook in
+// HandleRate).
+func (c *Core) rosAfterRate(stats RateStats) {
+	s := c.ros
+	if s == nil {
+		return
+	}
+	if s.downMinLoad > 0 {
+		s.samples = append(s.samples, rosSample{stats.Timestamp, stats.DlRateKbps, stats.UlRateKbps})
+		n := 0
+		for n < len(s.samples) && stats.Timestamp.Sub(s.samples[n].at) > s.downLoadWindow {
+			n++
+		}
+		s.samples = s.samples[n:]
+	}
+	c.rosFlush(stats.Timestamp)
+}
+
+// peakLoad is the peak throughput of a direction in the last
+// downLoadWindow against the applied limit.
+func (s *rosState) peakLoad(i int) float64 {
+	var peak float64
+	for _, smp := range s.samples {
+		v := smp.dl
+		if i == 1 {
+			v = smp.ul
+		}
+		peak = max(peak, v)
+	}
+	if s.applied[i] <= 0 {
+		return 0
+	}
+	return peak / float64(s.applied[i])
 }
 
 // rosAfterPing collects the causes of the decisions of a ping, then
@@ -169,6 +219,8 @@ func (c *Core) EnableROS(r *RouterOSConfig) {
 		upInterval:        secondsDur(r.UpIntervalS),
 		upOnlyHighLoad:    r.UpOnlyHighLoad,
 		downHysteresisKbp: float64(r.DownHysteresisKbps),
+		downMinLoad:       r.DownMinLoadPct / 100,
+		downLoadWindow:    secondsDur(r.DownLoadWindowS),
 	}
 }
 
@@ -274,6 +326,21 @@ func (c *Core) rosFlush(now time.Time) {
 		r := ds.shaperRateKbps
 
 		switch {
+		case r < float64(a)-s.downHysteresisKbp && a <= maxQ && s.downMinLoad > 0 &&
+			s.why[i].bbDecreases > 0 && s.peakLoad(i) < s.downMinLoad:
+			// Bufferbloat without load: a delay jump of the link, not
+			// a queue. No decrease.
+			s.held++
+			s.heldSinceLog++
+			// At most one line each minute: on LTE, the delay jumps often.
+			if s.heldLoggedAt.IsZero() || now.Sub(s.heldLoggedAt) >= time.Minute {
+				c.logger.Infof("[%s] routeros: [%s] held %d decrease(s): bufferbloat at peak load %.0f%% < down_min_load_pct %.0f%%; last: %s",
+					c.name, dir, s.heldSinceLog, 100*s.peakLoad(i), 100*s.downMinLoad, s.why[i].describe(c, dir, a, floorStep(r, step)))
+				s.heldLoggedAt = now
+				s.heldSinceLog = 0
+			}
+			ds.shaperRateKbps = float64(a)
+			s.why[i] = rosWhy{}
 		case r < float64(a)-s.downHysteresisKbp || a > maxQ:
 			q := floorStep(r, step)
 			q = max(q, minQ)

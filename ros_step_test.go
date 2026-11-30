@@ -375,14 +375,14 @@ func TestROS_RecordAndReplay(t *testing.T) {
 		t.Error("recording has the password key")
 	}
 
-	recd, err := replayROSRecorded(path, nil)
+	recd, err := replayROSRecorded(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if recd.writes != 1 || recd.down != 1 {
 		t.Fatalf("recorded: %+v", recd)
 	}
-	res, err := replayROS(path, nil, "config")
+	res, err := replayROS(path, replayVariant{thrMs: -1, minLoadPct: -1, mode: "config"})
 	if err != nil {
 		t.Fatal(err)
 	}

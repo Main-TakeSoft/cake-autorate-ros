@@ -15,6 +15,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -30,9 +32,12 @@ import (
 func runReplay(args []string) int {
 	fs := flag.NewFlagSet("replay", flag.ContinueOnError)
 	modes := fs.String("modes", "latency,balanced,bandwidth", "comma-separated link modes; \"config\" is the mode of the config")
-	configPath := fs.String("config", "", "use this config (links and routeros) instead of the config in the recording")
+	var configs stringList
+	fs.Var(&configs, "config", "use this config (links and routeros) instead of the config in the recording; repeat for variants")
+	thrs := fs.String("thr", "", "comma-separated owd_delta_delay_thr_ms variants (both directions), e.g. 30,40,50")
+	minLoads := fs.String("minload", "", "comma-separated routeros.down_min_load_pct variants, e.g. 0,30,50")
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "usage: %s replay [-modes M1,M2] [-config FILE] RECORDING.jsonl[.gz]...\n", os.Args[0])
+		fmt.Fprintf(fs.Output(), "usage: %s replay [-modes M1,M2] [-config FILE]... [-thr T1,T2] [-minload P1,P2] RECORDING.jsonl[.gz]...\n", os.Args[0])
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -41,15 +46,6 @@ func runReplay(args []string) int {
 	if fs.NArg() == 0 {
 		fs.Usage()
 		return 2
-	}
-	var override *Config
-	if *configPath != "" {
-		c, err := LoadConfig(*configPath)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "error: %v\n", err)
-			return 1
-		}
-		override = c
 	}
 	modeList := strings.Split(*modes, ",")
 	for _, m := range modeList {
@@ -61,37 +57,153 @@ func runReplay(args []string) int {
 			return 2
 		}
 	}
+	thrList, err := parseFloats(*thrs)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: -thr: %v\n", err)
+		return 2
+	}
+	loadList, err := parseFloats(*minLoads)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: -minload: %v\n", err)
+		return 2
+	}
+
+	// The variants: each config × each threshold × each minimum load.
+	type base struct {
+		label string
+		cfg   *Config // nil: the config of the recording
+	}
+	bases := []base{{"", nil}}
+	if len(configs) > 0 {
+		bases = nil
+		for _, path := range configs {
+			c, err := LoadConfig(path)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			bases = append(bases, base{strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)), c})
+		}
+	}
+	if len(thrList) == 0 {
+		thrList = []float64{-1}
+	}
+	if len(loadList) == 0 {
+		loadList = []float64{-1}
+	}
+	var variants []replayVariant
+	for _, b := range bases {
+		for _, thr := range thrList {
+			for _, ml := range loadList {
+				for _, m := range modeList {
+					v := replayVariant{base: b.cfg, thrMs: thr, minLoadPct: ml, mode: m}
+					parts := []string{m}
+					if b.label != "" {
+						parts = append([]string{b.label}, parts...)
+					}
+					if thr >= 0 {
+						parts = append(parts, fmt.Sprintf("thr%g", thr))
+					}
+					if ml >= 0 {
+						parts = append(parts, fmt.Sprintf("ml%g", ml))
+					}
+					v.label = strings.Join(parts, " ")
+					variants = append(variants, v)
+				}
+			}
+		}
+	}
 
 	code := 0
 	for _, path := range fs.Args() {
 		fmt.Printf("%s\n", path)
-		fmt.Printf("  %-10s %8s %7s %6s %6s %6s %12s %12s %9s %9s\n",
-			"mode", "hours", "writes", "w/h", "down", "up", "mean dl", "mean ul", "dl min", "dl max")
-		rec, err := replayROSRecorded(path, override)
+		fmt.Printf("  %-28s %7s %7s %6s %6s %6s %6s %9s %9s %8s %8s\n",
+			"variant", "hours", "writes", "w/h", "down", "up", "held", "mean dl", "mean ul", "dl min", "dl max")
+		rec, err := replayROSRecorded(path)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %s: %v\n", path, err)
 			code = 1
 			continue
 		}
 		rec.print("recorded")
-		for _, m := range modeList {
-			res, err := replayROS(path, override, m)
+		for _, v := range variants {
+			res, err := replayROS(path, v)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "error: %s: %v\n", path, err)
 				code = 1
 				break
 			}
-			res.print(m)
+			res.print(v.label)
 		}
 	}
 	return code
+}
+
+type stringList []string
+
+func (l *stringList) String() string     { return strings.Join(*l, ",") }
+func (l *stringList) Set(v string) error { *l = append(*l, v); return nil }
+
+func parseFloats(s string) ([]float64, error) {
+	if s == "" {
+		return nil, nil
+	}
+	var out []float64
+	for _, f := range strings.Split(s, ",") {
+		v, err := strconv.ParseFloat(strings.TrimSpace(f), 64)
+		if err != nil || v < 0 {
+			return nil, fmt.Errorf("bad value %q", f)
+		}
+		out = append(out, v)
+	}
+	return out, nil
+}
+
+// replayVariant is a config variant of a replay.
+type replayVariant struct {
+	label      string
+	base       *Config // nil: the config of the recording
+	thrMs      float64 // owd_delta_delay_thr_ms, -1: unchanged
+	minLoadPct float64 // routeros.down_min_load_pct, -1: unchanged
+	mode       string  // "config": the mode of the config
+}
+
+// config returns a copy of cfg with the changes of the variant.
+func (v replayVariant) config(header *Config) (*Config, error) {
+	src := v.base
+	if src == nil {
+		src = header
+	}
+	if src == nil || src.RouterOS == nil || len(src.Links) != 1 {
+		return nil, fmt.Errorf("the config has no routeros section or not one link (use -config)")
+	}
+	cfg := *src
+	cfg.Links = append([]LinkConfig(nil), src.Links...)
+	ros := *src.RouterOS
+	cfg.RouterOS = &ros
+	link := &cfg.Links[0]
+	if v.mode != "config" {
+		m := v.mode
+		link.Mode = &m
+	}
+	if v.thrMs >= 0 {
+		link.Download.OWDDeltaDelayThrMs = v.thrMs
+		link.Upload.OWDDeltaDelayThrMs = v.thrMs
+	}
+	if v.minLoadPct >= 0 {
+		ros.DownMinLoadPct = v.minLoadPct
+		if ros.DownLoadWindowS == 0 {
+			ros.DownLoadWindowS = 5
+		}
+	}
+	return &cfg, nil
 }
 
 // replayStats are the results of a replay.
 type replayStats struct {
 	hours            float64
 	writes, failed   int
-	down, up         int
+	down, up, held   int
 	sumDl, sumUl     float64 // kbps × seconds, while the limit is known
 	knownS           float64
 	minDl, maxDl     int
@@ -138,8 +250,8 @@ func (s *replayStats) print(name string) {
 	if s.failed > 0 {
 		writes += fmt.Sprintf("(-%d)", s.failed)
 	}
-	fmt.Printf("  %-10s %8.2f %7s %6.0f %6d %6d %12s %12s %8dM %8dM\n",
-		name, s.hours, writes, wph, s.down, s.up, mean(s.sumDl), mean(s.sumUl), s.minDl/1000, s.maxDl/1000)
+	fmt.Printf("  %-28s %7.2f %7s %6.0f %6d %6d %6d %9s %9s %7dM %7dM\n",
+		name, s.hours, writes, wph, s.down, s.up, s.held, mean(s.sumDl), mean(s.sumUl), s.minDl/1000, s.maxDl/1000)
 }
 
 // replayEvent has the fields of all event types.
@@ -215,7 +327,7 @@ func readReplay(path string, fn func(header *recHeaderEvent, start time.Time, ev
 
 // replayROSRecorded returns the statistics of the real writes in a
 // recording.
-func replayROSRecorded(path string, override *Config) (*replayStats, error) {
+func replayROSRecorded(path string) (*replayStats, error) {
 	st := &replayStats{}
 	var first, last int64 = -1, 0
 	err := readReplay(path, func(_ *recHeaderEvent, _ time.Time, ev *replayEvent) error {
@@ -261,7 +373,7 @@ func (replayActor) SetLimit(int, int) bool { return true }
 
 // replayROS replays a recording with a mode ("config": the mode of the
 // config).
-func replayROS(path string, override *Config, mode string) (*replayStats, error) {
+func replayROS(path string, v replayVariant) (*replayStats, error) {
 	st := &replayStats{}
 	var core *Core
 	var linkName string
@@ -271,19 +383,11 @@ func replayROS(path string, override *Config, mode string) (*replayStats, error)
 
 	err := readReplay(path, func(header *recHeaderEvent, start time.Time, ev *replayEvent) error {
 		if core == nil {
-			cfg := header.Config
-			if override != nil {
-				cfg = override
+			cfg, err := v.config(header.Config)
+			if err != nil {
+				return err
 			}
-			if cfg == nil || cfg.RouterOS == nil || len(cfg.Links) != 1 {
-				return fmt.Errorf("the config has no routeros section or not one link (use -config)")
-			}
-			// Copy: each replay gets its own link and Core.
 			link := cfg.Links[0]
-			if mode != "config" {
-				m := mode
-				link.Mode = &m
-			}
 			lcfg := cfg.ForLink(&link)
 			linkName = header.Config.Links[0].Name
 			core = NewCore(&link, lcfg, cfg.RouterOS.MTUDl, cfg.RouterOS.MTUUl, replayActor{}, logger)
@@ -300,7 +404,7 @@ func replayROS(path string, override *Config, mode string) (*replayStats, error)
 		ts := start.Add(time.Duration(ev.T) * time.Microsecond)
 		before := core.ros.writes
 		beforeFailed := core.ros.failed
-		beforeDown, beforeUp := core.ros.downWrites, core.ros.upWrites
+		beforeDown, beforeUp, beforeHeld := core.ros.downWrites, core.ros.upWrites, core.ros.held
 		switch ev.Type {
 		case recStart:
 			core.Start(ts)
@@ -325,7 +429,7 @@ func replayROS(path string, override *Config, mode string) (*replayStats, error)
 		case recPause:
 			core.SetPaused(ev.Dir, ev.Paused)
 		case recMode:
-			if mode == "config" {
+			if v.mode == "config" {
 				core.SetMode(ev.Mode)
 			}
 		case recROSSync:
@@ -342,6 +446,7 @@ func replayROS(path string, override *Config, mode string) (*replayStats, error)
 		st.failed += core.ros.failed - beforeFailed
 		st.down += core.ros.downWrites - beforeDown
 		st.up += core.ros.upWrites - beforeUp
+		st.held += core.ros.held - beforeHeld
 		st.observe(core.ROSApplied())
 		return nil
 	})

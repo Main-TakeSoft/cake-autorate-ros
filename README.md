@@ -18,6 +18,7 @@ Sterownik limitu łącza LTE dla **MikroTik RouterOS** (RB5009, RouterOS 7.2x), 
 | Krok i ogranicznik zapisów | Limit jest wielokrotnością kroku (DL 20M, UL 5M). W dół od razu do wartości zaokrąglonej w dół (kilka kroków naraz), ale nie częściej niż co `min_write_interval_s`. W górę o jeden krok, tylko przy wysokim obciążeniu, nie częściej niż co `up_interval_s` od ostatniej zmiany kierunku. |
 | Obciążenie względem faktycznego limitu | Algorytm liczy obciążenie względem ustawionego limitu, a nie własnej stawki; jego stawka jest najwyżej krok powyżej limitu. Błąd zapisu = brak zmiany. |
 | Bramka „aktywne łącze” | Zapis tylko, gdy aktywna trasa `0.0.0.0/0` wychodzi przez `gate_interface` (`immediate-gw` = `…%ether1`). Po przełączeniu na TP-Link — wstrzymanie (limit ustawia `wan-monitor`). Po powrocie LTE: odczekanie `resume_delay_s`, przejęcie bieżącego limitu, reset bazowych opóźnień. Zmiana limitu przez inny program jest wykrywana i przejmowana. |
+| `down_min_load_pct` | Spadek z powodu bufferbloat tylko, gdy szczytowe obciążenie kierunku z ostatnich `down_load_window_s` (domyślnie 5 s) względem limitu ≥ progu. Na LTE opóźnienie skacze też bez ruchu (to nie bufor). Szczyt z okna, a nie bieżąca próbka: przy nagłym spadku pojemności bieżące obciążenie też spada, a spadek limitu jest wtedy potrzebny. Wstrzymane spadki: w logu `held` (najwyżej linia na minutę). Spadek do `base` (decay) nie jest wstrzymywany. Domyślnie 0 (wyłączone). |
 | `dry_run` | Zamiast zapisu log `DRY: … max-limit=…`, zapis uznawany za udany. Uwaga: realny limit się nie zmienia, więc obciążenie względem symulowanego limitu jest zaniżone — tryb do oceny decyzji i liczby zapisów, nie przepustowości. |
 | MTU z YAML | `mtu_dl`/`mtu_ul` zamiast odczytu z sysfs. |
 | Nagrywanie | Upstreamowe `record_dir`/`--record` + zdarzenia `ros_sync` (bramka, limit na kolejce) i `ros_write` (zapis + wynik). |
@@ -90,9 +91,12 @@ routeros: [dl] down: bufferbloat, 3 decreases, window 4/6 (thr 2), achieved 900 
 ```
 cake-autorate-ros replay -modes latency,balanced,bandwidth /data/rec/cake-autorate-*.jsonl.gz
 cake-autorate-ros replay -config inny.yaml -modes config plik.jsonl.gz   # inne kroki/interwały
+# siatka wariantów: progi opóźnienia (ms, oba kierunki) × down_min_load_pct × tryby
+cake-autorate-ros replay -modes balanced -thr 30,40,50 -minload 0,30,50 plik.jsonl.gz
+# -config można powtórzyć: każdy plik to osobny wariant (etykieta = nazwa pliku)
 ```
 
-Dla każdego pliku: wiersz `recorded` (faktyczne zapisy) i po wierszu na tryb: liczba zapisów, zapisy/h, w dół/w górę, średni limit DL/UL ważony czasem, min/max DL. **To porównanie kontrfaktyczne**: pingi i ruch w nagraniu powstały pod faktycznym limitem, więc pokazuje kierunek decyzji i liczbę zapisów każdego trybu, nie opóźnienie, jakie by dał. Uruchamiać na Linuksie (upstream nie buduje się na Windows) albo w kontenerze: `/container shell autorate`.
+Dla każdego pliku: wiersz `recorded` (faktyczne zapisy) i po wierszu na wariant: liczba zapisów, zapisy/h, w dół/w górę, `held` (spadki wstrzymane przez `down_min_load_pct`), średni limit DL/UL ważony czasem, min/max DL. **To porównanie kontrfaktyczne**: pingi i ruch w nagraniu powstały pod faktycznym limitem, więc pokazuje kierunek decyzji i liczbę zapisów każdego trybu, nie opóźnienie, jakie by dał. Uruchamiać na Linuksie (upstream nie buduje się na Windows) albo w kontenerze: `/container shell autorate`.
 
 ## Rozwój
 
