@@ -25,10 +25,22 @@ type fakeRules struct {
 	failDel []string
 }
 
+// privateTempDir is t.TempDir with mode 0700. t.TempDir follows the umask:
+// with 002 (Debian user groups) it is group-writable, and
+// checkPingRuleState refuses it.
+func privateTempDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 func (f *fakeRules) install(t *testing.T) {
 	t.Helper()
 	old, oldState := execCommand, pingRuleState
-	pingRuleState = t.TempDir() + "/ping-rules"
+	pingRuleState = privateTempDir(t) + "/ping-rules"
 	execCommand = func(name string, args ...string) ([]byte, error) {
 		fam := args[0]
 		if fam == "-6" && f.noV6 {
@@ -200,7 +212,7 @@ func TestPingRules_UnsafeStateIsRefused(t *testing.T) {
 	}
 
 	// A file that others can write.
-	dir = t.TempDir()
+	dir = privateTempDir(t)
 	pingRuleState = dir + "/ping-rules"
 	if err := os.WriteFile(pingRuleState, []byte("-4 wan0\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -213,7 +225,7 @@ func TestPingRules_UnsafeStateIsRefused(t *testing.T) {
 	}
 
 	// A symbolic link as the state file.
-	dir = t.TempDir()
+	dir = privateTempDir(t)
 	target := t.TempDir() + "/other"
 	if err := os.WriteFile(target, []byte("-4 wan0\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -276,7 +288,7 @@ func TestPingRules_Kernel(t *testing.T) {
 	}
 	defer exec.Command("ip", "link", "del", "cavping0").Run()
 	old := pingRuleState
-	pingRuleState = t.TempDir() + "/ping-rules"
+	pingRuleState = privateTempDir(t) + "/ping-rules"
 	t.Cleanup(func() { pingRuleState = old })
 	show := func() string {
 		out, _ := exec.Command("ip", "-4", "rule", "show", "pref", "900").CombinedOutput()
