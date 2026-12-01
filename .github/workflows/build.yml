@@ -160,10 +160,25 @@ jobs:
           sudo apt-get install -y --no-install-recommends qemu-user-static
 
       # The tests that need raw sockets or root skip, as in the job test.
+      # Under qemu the tests use one core, and the two simulator tests take
+      # most of the time: one process each, in parallel with the rest (half
+      # the time with 4 vCPUs).
       - name: Run the tests with qemu
         run: |
           GOOS=linux GOARCH=mips64 GOMIPS64=softfloat CGO_ENABLED=0 go test -c -o cav-mips64.test .
-          qemu-mips64-static ./cav-mips64.test -test.count=1
+          # The split names the tests: a renamed test would run twice (the
+          # skip no longer matches) or not at all. Fail instead.
+          for t in TestSimBaseline TestSimScorecard; do
+            qemu-mips64-static ./cav-mips64.test -test.list "^$t\$" | grep -qx "$t" \
+              || { echo "::error::no test $t: fix the split in build.yml"; exit 1; }
+          done
+          q() { qemu-mips64-static ./cav-mips64.test -test.count=1 "$@"; }
+          q -test.run '^TestSimBaseline$' > baseline.log 2>&1 & p1=$!
+          q -test.run '^TestSimScorecard$' > scorecard.log 2>&1 & p2=$!
+          q -test.skip '^(TestSimBaseline|TestSimScorecard)$' > rest.log 2>&1 & p3=$!
+          rc=0; for p in $p1 $p2 $p3; do wait $p || rc=1; done
+          cat baseline.log scorecard.log rest.log
+          exit $rc
 
   build:
     needs: test
