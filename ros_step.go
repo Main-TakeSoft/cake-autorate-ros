@@ -32,6 +32,14 @@ import (
 //     up_only_high_load, the limit stays low after a decrease until the
 //     next high load (upstream moves the rate toward the base rate at low
 //     load in both directions).
+//   - Hold above the base rate (above_base_hold_s): above the base rate, a
+//     decrease that comes only from the decay (low load, no bufferbloat)
+//     waits until the load is below high_load_thr for above_base_hold_s
+//     without a break (after the last change of the direction and the last
+//     sample with high load), then goes one step, never below the base
+//     rate. Without it, each step up at high load gave a step down some
+//     seconds later: the decay of R (0.99 each second) rounded down to the
+//     step. A decrease on bufferbloat is not held.
 //   - IDLE (idle_restore_base): the base rates with one write. In IDLE there
 //     are no pings, and the limit before the sleep is old.
 //   - One write sets the two directions (max-limit=UL/DL).
@@ -56,6 +64,7 @@ type rosState struct {
 	downMinLoad       float64 // fraction, 0: off
 	downLoadWindow    time.Duration
 	recoverInterval   time.Duration // 0: no recovery
+	aboveHold         time.Duration // 0: no hold of the decay above the base rate
 	idleRestoreBase   bool
 
 	// samples are the throughput samples of the last downLoadWindow.
@@ -71,6 +80,12 @@ type rosState struct {
 	// lastBB is the time of the last bufferbloat of each direction that
 	// down_min_load_pct does not hold (it blocks the recovery).
 	lastBB [2]time.Time
+	// highLoadAt is the time of the last throughput sample with high load
+	// of each direction (for above_base_hold_s).
+	highLoadAt [2]time.Time
+	// decayHeld: the decay of the direction is held now (one log line and
+	// one count for each episode, until the next change).
+	decayHeld [2]bool
 	// idlePending: Core was in IDLE, the base rates are not written yet.
 	idlePending bool
 
@@ -86,6 +101,9 @@ type rosState struct {
 	held         int
 	heldLoggedAt time.Time
 	heldSinceLog int
+	// aboveHeld: episodes of decay above the base rate that
+	// above_base_hold_s held back (at least for some time).
+	aboveHeld int
 
 	// why collects the causes of the rate changes of each direction since
 	// its last write, for the log of the next write.
@@ -104,9 +122,10 @@ type rosWhy struct {
 	owdPings     int     // pings above the threshold with one-way delays
 	rttPings     int     // pings above the threshold with RTT/2
 	overThr      map[string]int
-	achievedKbps float64 // at the last decrease
-	recover      bool    // the change is a step toward the base rate
-	idle         bool    // the change is the base rate after IDLE
+	achievedKbps float64       // at the last decrease
+	recover      bool          // the change is a step toward the base rate
+	lowLoadFor   time.Duration // decay above the base rate after this low load (above_base_hold_s)
+	idle         bool          // the change is the base rate after IDLE
 }
 
 type rosSample struct {
@@ -129,6 +148,11 @@ func (c *Core) rosAfterRate(stats RateStats) {
 			n++
 		}
 		s.samples = s.samples[n:]
+	}
+	for _, dir := range Directions() {
+		if c.getDirState(dir).loadPercent >= c.cfg.HighLoadThr {
+			s.highLoadAt[dirIdx(dir)] = stats.Timestamp
+		}
 	}
 	c.rosFlush(stats.Timestamp)
 }
@@ -211,7 +235,11 @@ func (w *rosWhy) describe(c *Core, dir Direction, from, to int) string {
 		fmt.Fprintf(&b, "down: bufferbloat, %d decreases, window %d/%d (thr %d), achieved %.0f kbps",
 			w.bbDecreases, w.windowCount, len(ds.delayWindow), c.cfg.BufferbloatDetectionThr, w.achievedKbps)
 	case w.decays > 0:
-		fmt.Fprintf(&b, "down: decay to base %d kbps (%d steps)", base, w.decays)
+		fmt.Fprintf(&b, "down: decay to base %d kbps (%d steps", base, w.decays)
+		if w.lowLoadFor > 0 {
+			fmt.Fprintf(&b, "; 1 step after %.0fs low load", w.lowLoadFor.Seconds())
+		}
+		b.WriteString(")")
 	default:
 		fmt.Fprintf(&b, "down: rate reset (state %s)", c.state)
 	}
@@ -251,6 +279,7 @@ func (c *Core) EnableROS(r *RouterOSConfig) {
 		downMinLoad:       r.DownMinLoadPct / 100,
 		downLoadWindow:    secondsDur(r.DownLoadWindowS),
 		recoverInterval:   r.recoverInterval(),
+		aboveHold:         r.aboveBaseHold(),
 		idleRestoreBase:   r.idleRestoreBase(),
 	}
 }
@@ -278,6 +307,7 @@ func (c *Core) ROSSync(open bool, dlKbps, ulKbps int, resetDelays bool, now time
 		s.why = [2]rosWhy{}
 		// The next increase waits the full interval.
 		s.lastChange = [2]time.Time{now, now}
+		s.decayHeld = [2]bool{}
 		c.dl.shaperRateKbps = float64(dlKbps)
 		c.ul.shaperRateKbps = float64(ulKbps)
 	}
@@ -394,10 +424,32 @@ func (c *Core) rosFlush(now time.Time) {
 			q := floorStep(r, step)
 			q = max(q, minQ)
 			q = min(q, maxQ)
-			if q < a {
-				target[i] = q
-				down[i] = true
+			if q >= a {
+				break
 			}
+			if s.aboveHold > 0 && a > dc.BaseRateKbps && a <= maxQ &&
+				s.why[i].bbDecreases == 0 && s.why[i].decays > 0 {
+				// Only the decay above the base rate: one step after
+				// above_base_hold_s without high load.
+				since := s.lastChange[i]
+				if s.highLoadAt[i].After(since) {
+					since = s.highLoadAt[i]
+				}
+				low := now.Sub(since)
+				if low < s.aboveHold {
+					if !s.decayHeld[i] {
+						s.decayHeld[i] = true
+						s.aboveHeld++
+						c.logger.Infof("[%s] routeros: [%s] decay held: limit %d kbps above base %d kbps, %.0fs low load of above_base_hold_s %.0fs",
+							c.name, dir, a, dc.BaseRateKbps, low.Seconds(), s.aboveHold.Seconds())
+					}
+					continue
+				}
+				q = max(q, ceilStep(float64(a), step)-step, dc.BaseRateKbps)
+				s.why[i].lowLoadFor = low
+			}
+			target[i] = q
+			down[i] = true
 		case upQ <= maxQ:
 			highLoad := ds.loadPercent >= c.cfg.HighLoadThr
 			if r >= float64(upQ) && (highLoad || !s.upOnlyHighLoad) && now.Sub(s.lastChange[i]) >= s.upInterval {
@@ -459,6 +511,7 @@ func (c *Core) rosFlush(now time.Time) {
 			s.idleWrites++
 		}
 		s.lastChange[i] = now
+		s.decayHeld[i] = false
 		c.getDirState(dir).shaperRateKbps = float64(target[i])
 		ds := c.getDirState(dir)
 		ds.lastRequestedKbps = target[i]

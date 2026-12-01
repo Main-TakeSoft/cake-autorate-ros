@@ -382,7 +382,7 @@ func TestROS_RecordAndReplay(t *testing.T) {
 	if recd.writes != 1 || recd.down != 1 {
 		t.Fatalf("recorded: %+v", recd)
 	}
-	res, err := replayROS(path, replayVariant{thrMs: -1, minLoadPct: -1, recoverS: -1, idleBase: -1, mode: "config"})
+	res, err := replayROS(path, replayVariant{thrMs: -1, minLoadPct: -1, recoverS: -1, idleBase: -1, aboveHoldS: -1, mode: "config"})
 	if err != nil {
 		t.Fatal(err)
 	}

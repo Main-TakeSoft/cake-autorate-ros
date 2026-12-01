@@ -71,9 +71,11 @@ func TestROS_DownMinLoad_PeakWindow(t *testing.T) {
 	}
 }
 
-// The decay to the base rate is not held.
+// down_min_load_pct does not hold the decay to the base rate
+// (above_base_hold_s off here: ros_abovehold_test.go).
 func TestROS_DownMinLoad_DecayNotHeld(t *testing.T) {
 	c, act, t0 := newMinLoadCore(t, 50)
+	c.ros.aboveHold = 0
 	c.ROSSync(true, 260000, 30000, false, t0)
 	c.HandleRate(RateStats{DlRateKbps: 100, UlRateKbps: 50, Timestamp: t0.Add(time.Second)})
 	ts := t0.Add(1200 * time.Millisecond)

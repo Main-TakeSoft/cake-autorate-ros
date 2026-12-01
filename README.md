@@ -17,6 +17,7 @@ Sterownik limitu łącza LTE dla **MikroTik RouterOS** (RB5009, RouterOS 7.2x), 
 | Backend RouterOS | Liczniki `rx-byte`/`tx-byte` interfejsu (domyślnie `ether1`, co 500 ms) i zapis `max-limit=UL/DL` simple queue (domyślnie `wan`) jednym poleceniem. Dwa połączenia API (odczyt / zapis), deadline na każde wywołanie, ponowne łączenie. |
 | Krok i ogranicznik zapisów | Limit jest wielokrotnością kroku (DL 20M, UL 5M). W dół od razu do wartości zaokrąglonej w dół (kilka kroków naraz), ale nie częściej niż co `min_write_interval_s`. W górę o jeden krok, przy wysokim obciążeniu, nie częściej niż co `up_interval_s` od ostatniej zmiany kierunku. |
 | Powrót do `base` od dołu | Gdy limit < `base`, obciążenie poniżej `high_load_thr` i brak bufferbloat (ani w oknie opóźnień, ani w ostatnich `base_recover_interval_s`) — +1 krok w stronę `base`, nie częściej niż co `base_recover_interval_s` (domyślnie = `up_interval_s`; 0 = wyłączone), nigdy powyżej `base`. Odpowiednik upstreamowego `shaper_rate_adjust_up_load_low`: bez tego przy `up_only_high_load` limit po spadkach zostawał nisko aż do następnego wysokiego obciążenia. Bufferbloat wstrzymany przez `down_min_load_pct` nie blokuje powrotu. W logu: `[dl] up: recover to base 200000 kbps (1 step; load 3%)`. |
+| `above_base_hold_s` | Zejście **ponad** `base` przy niskim obciążeniu (decay, nie bufferbloat) dopiero, gdy obciążenie < `high_load_thr` trwa nieprzerwanie `above_base_hold_s` — licząc od ostatniej zmiany limitu kierunku (zapisu w górę albo poprzedniego kroku w dół) i od ostatniej próbki z wysokim obciążeniem (wysokie obciążenie w trakcie oczekiwania zeruje licznik). Potem −1 krok (nie od razu do `base`), kolejne kroki też co `above_base_hold_s`, nigdy poniżej `base`. Bez tego rdzeń zmniejsza stawkę ×0,99 co sekundę, a zaokrąglenie w dół do kroku dawało zapis 220→200 już 8–20 s po kroku 200→220 (ok. połowa zapisów). Bufferbloat ponad `base` schodzi od razu (z `down_min_load_pct` i `min_write_interval_s`); kroki w górę, powrót do `base` od dołu i IDLE bez zmian. Ten sam mechanizm dla DL i UL. Domyślnie = `up_interval_s`; 0 = wyłączone (zachowanie jak wcześniej). W logu: raz na epizod `[dl] decay held: limit 220000 kbps above base 200000 kbps, 1s low load of above_base_hold_s 45s`, przy zapisie `[dl] down: decay to base 200000 kbps (90 steps; 1 step after 45s low load)`. |
 | `idle_restore_base` | W IDLE (brak pingów, stan sprzed snu nieaktualny) — jeśli limit ≠ `base`, ustawienie `base` obu kierunków jednym zapisem (także z góry). Przy zamkniętej bramce zapis czeka na jej otwarcie. Domyślnie `true`; ma pierwszeństwo przed `min_shaper_rates_enforcement`. W logu: `[dl] idle: restore base 200000 kbps (state IDLE)`. |
 | Obciążenie względem faktycznego limitu | Algorytm liczy obciążenie względem ustawionego limitu, a nie własnej stawki; jego stawka jest najwyżej krok powyżej limitu. Błąd zapisu = brak zmiany. |
 | Bramka „aktywne łącze” | Zapis tylko, gdy aktywna trasa `0.0.0.0/0` wychodzi przez `gate_interface` (`immediate-gw` = `…%ether1`). Po przełączeniu na WAN2 — wstrzymanie (limit ustawia `wan-monitor`). Po powrocie LTE: odczekanie `resume_delay_s`, przejęcie bieżącego limitu, reset bazowych opóźnień. Profil WAN2 (sterowanie limitem na łączu zapasowym) — później. Zmiana limitu przez inny program jest wykrywana i przejmowana. |
@@ -35,7 +36,7 @@ Nowy kod jest w plikach `ros_*.go`. W plikach upstreamu tylko krótkie haki z ko
 | `core.go` | pole `ros`; `rosFlush` po `HandleRate`/`HandlePing`; obciążenie względem `loadBaseKbps`; `applyRate` nie woła `SetRate` w trybie ROS |
 | `config.go` | pole `RouterOS` (`routeros:`), wywołanie `finishRouterOS` w `LoadConfig` |
 | `controller.go` | pole `ros`, `initROS` w `NewLinkController`, monitor przez API, zdarzenia ROS w pętli, `rosStop`, `SetRate`/`InvalidateShaper` bez shapera |
-| `main.go` | podkomenda `replay`; bez reguł `ip rule` (pinner) w trybie ROS; `rosSetupLogger` (strefa, `log_timestamps`); nazwa nagrania w UTC |
+| `main.go` | podkomenda `replay`; sekcja `routeros` (zakomentowana) w `-defaults`; bez reguł `ip rule` (pinner) w trybie ROS; `rosSetupLogger` (strefa, `log_timestamps`); nazwa nagrania w UTC |
 | `recorder.go` | `start` w nagłówku nagrania w UTC |
 
 Usunięte: workflowy OpenWrt/release upstreamu (`openwrt.yml`, `package.yml`, `release.yml`). `build.yml` (testy) zostaje.
@@ -100,10 +101,12 @@ cake-autorate-ros replay -config inny.yaml -modes config plik.jsonl.gz   # inne 
 cake-autorate-ros replay -modes balanced -thr 30,40,50 -minload 0,30,50 plik.jsonl.gz
 # powrót do base od dołu (s, 0 = wył.) × przywracanie base w IDLE (0/1)
 cake-autorate-ros replay -modes config -recover 0,45,90 -idlebase 0,1 plik.jsonl.gz
+# wstrzymanie decay ponad base (s, 0 = wył.)
+cake-autorate-ros replay -modes config -abovehold 0,45,90 plik.jsonl.gz
 # -config można powtórzyć: każdy plik to osobny wariant (etykieta = nazwa pliku)
 ```
 
-Dla każdego pliku: wiersz `recorded` (faktyczne zapisy) i po wierszu na wariant: liczba zapisów, zapisy/h, w dół/w górę, `rec` (kroki powrotu do `base`, zawarte w „w górę”), `idle` (kierunki ustawione na `base` w IDLE), `held` (spadki wstrzymane przez `down_min_load_pct`), średni limit DL/UL ważony czasem, min/max DL. **To porównanie kontrfaktyczne**: pingi i ruch w nagraniu powstały pod faktycznym limitem, więc pokazuje kierunek decyzji i liczbę zapisów każdego trybu, nie opóźnienie, jakie by dał. Uruchamiać na Linuksie (upstream nie buduje się na Windows) albo w kontenerze: `/container shell autorate`.
+Dla każdego pliku: wiersz `recorded` (faktyczne zapisy) i po wierszu na wariant: liczba zapisów, zapisy/h, w dół/w górę, `rec` (kroki powrotu do `base`, zawarte w „w górę”), `idle` (kierunki ustawione na `base` w IDLE), `held` (spadki wstrzymane przez `down_min_load_pct`), `ahold` (epizody decay ponad `base` wstrzymane przez `above_base_hold_s`, choćby na chwilę; oszczędność widać w `writes`), średni limit DL/UL ważony czasem, min/max DL. **To porównanie kontrfaktyczne**: pingi i ruch w nagraniu powstały pod faktycznym limitem, więc pokazuje kierunek decyzji i liczbę zapisów każdego trybu, nie opóźnienie, jakie by dał. Uruchamiać na Linuksie (upstream nie buduje się na Windows) albo w kontenerze: `/container shell autorate`.
 
 ## Rozwój
 
@@ -111,4 +114,4 @@ Dla każdego pliku: wiersz `recorded` (faktyczne zapisy) i po wierszu na wariant
 go vet ./... && go test ./...      # Linux (testy upstreamu wymagają Linuksa)
 ```
 
-Testy części RouterOS: `ros_step_test.go` (krok, ogranicznik, bramka, błąd zapisu, nagranie i replay).
+Testy części RouterOS: `ros_step_test.go` (krok, ogranicznik, bramka, błąd zapisu, nagranie i replay), `ros_minload_test.go`, `ros_recover_test.go`, `ros_abovehold_test.go`.

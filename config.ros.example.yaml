@@ -59,6 +59,12 @@ routeros:
   # bufferbloat -> +1 krok nie częściej niż co tyle s (domyślnie = up_interval_s,
   # 0 = wyłączone; nigdy powyżej base).
   base_recover_interval_s: 45
+  # Zejście ponad base przy niskim obciążeniu (decay, nie bufferbloat): dopiero
+  # po tylu s bez wysokiego obciążenia (od ostatniej zmiany kierunku i ostatniej
+  # próbki z wysokim obciążeniem), o 1 krok, nigdy poniżej base. Bez tego każdy
+  # krok w górę (np. 200->220) wracał po 8-20 s (drugi zapis na flash).
+  # Bufferbloat ponad base schodzi od razu. Domyślnie = up_interval_s, 0 = wyłączone.
+  above_base_hold_s: 45
   # W IDLE (brak pingów) ustaw base jednym zapisem, jeśli limit != base.
   idle_restore_base: true
   # false: bez daty/czasu na początku linii logu (RouterOS/VictoriaLogs dodają własny).

@@ -38,8 +38,9 @@ func runReplay(args []string) int {
 	minLoads := fs.String("minload", "", "comma-separated routeros.down_min_load_pct variants, e.g. 0,30,50")
 	recovers := fs.String("recover", "", "comma-separated routeros.base_recover_interval_s variants (0: off), e.g. 0,45,90")
 	idleBases := fs.String("idlebase", "", "comma-separated routeros.idle_restore_base variants (0 or 1), e.g. 0,1")
+	aboveHolds := fs.String("abovehold", "", "comma-separated routeros.above_base_hold_s variants (0: off), e.g. 0,45,90")
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "usage: %s replay [-modes M1,M2] [-config FILE]... [-thr T1,T2] [-minload P1,P2] [-recover S1,S2] [-idlebase 0,1] RECORDING.jsonl[.gz]...\n", os.Args[0])
+		fmt.Fprintf(fs.Output(), "usage: %s replay [-modes M1,M2] [-config FILE]... [-thr T1,T2] [-minload P1,P2] [-recover S1,S2] [-idlebase 0,1] [-abovehold S1,S2] RECORDING.jsonl[.gz]...\n", os.Args[0])
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -80,9 +81,14 @@ func runReplay(args []string) int {
 		fmt.Fprintf(os.Stderr, "error: -idlebase: values 0 or 1\n")
 		return 2
 	}
+	holdList, err := parseFloats(*aboveHolds)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: -abovehold: %v\n", err)
+		return 2
+	}
 
 	// The variants: each config × threshold × minimum load × recovery
-	// interval × idle restore × mode.
+	// interval × idle restore × hold above the base rate × mode.
 	type base struct {
 		label string
 		cfg   *Config // nil: the config of the recording
@@ -111,32 +117,40 @@ func runReplay(args []string) int {
 	if len(idleList) == 0 {
 		idleList = []float64{-1}
 	}
+	if len(holdList) == 0 {
+		holdList = []float64{-1}
+	}
 	var variants []replayVariant
 	for _, b := range bases {
 		for _, thr := range thrList {
 			for _, ml := range loadList {
 				for _, rs := range recList {
 					for _, ib := range idleList {
-						for _, m := range modeList {
-							v := replayVariant{base: b.cfg, thrMs: thr, minLoadPct: ml, recoverS: rs, idleBase: ib, mode: m}
-							parts := []string{m}
-							if b.label != "" {
-								parts = append([]string{b.label}, parts...)
+						for _, ah := range holdList {
+							for _, m := range modeList {
+								v := replayVariant{base: b.cfg, thrMs: thr, minLoadPct: ml, recoverS: rs, idleBase: ib, aboveHoldS: ah, mode: m}
+								parts := []string{m}
+								if b.label != "" {
+									parts = append([]string{b.label}, parts...)
+								}
+								if thr >= 0 {
+									parts = append(parts, fmt.Sprintf("thr%g", thr))
+								}
+								if ml >= 0 {
+									parts = append(parts, fmt.Sprintf("ml%g", ml))
+								}
+								if rs >= 0 {
+									parts = append(parts, fmt.Sprintf("rec%g", rs))
+								}
+								if ib >= 0 {
+									parts = append(parts, fmt.Sprintf("idle%g", ib))
+								}
+								if ah >= 0 {
+									parts = append(parts, fmt.Sprintf("ah%g", ah))
+								}
+								v.label = strings.Join(parts, " ")
+								variants = append(variants, v)
 							}
-							if thr >= 0 {
-								parts = append(parts, fmt.Sprintf("thr%g", thr))
-							}
-							if ml >= 0 {
-								parts = append(parts, fmt.Sprintf("ml%g", ml))
-							}
-							if rs >= 0 {
-								parts = append(parts, fmt.Sprintf("rec%g", rs))
-							}
-							if ib >= 0 {
-								parts = append(parts, fmt.Sprintf("idle%g", ib))
-							}
-							v.label = strings.Join(parts, " ")
-							variants = append(variants, v)
 						}
 					}
 				}
@@ -147,8 +161,8 @@ func runReplay(args []string) int {
 	code := 0
 	for _, path := range fs.Args() {
 		fmt.Printf("%s\n", path)
-		fmt.Printf("  %-36s %7s %7s %6s %6s %6s %6s %6s %6s %9s %9s %8s %8s\n",
-			"variant", "hours", "writes", "w/h", "down", "up", "rec", "idle", "held", "mean dl", "mean ul", "dl min", "dl max")
+		fmt.Printf("  %-36s %7s %7s %6s %6s %6s %6s %6s %6s %6s %9s %9s %8s %8s\n",
+			"variant", "hours", "writes", "w/h", "down", "up", "rec", "idle", "held", "ahold", "mean dl", "mean ul", "dl min", "dl max")
 		rec, err := replayROSRecorded(path)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %s: %v\n", path, err)
@@ -206,6 +220,7 @@ type replayVariant struct {
 	minLoadPct float64 // routeros.down_min_load_pct, -1: unchanged
 	recoverS   float64 // routeros.base_recover_interval_s, -1: unchanged
 	idleBase   float64 // routeros.idle_restore_base (0, 1), -1: unchanged
+	aboveHoldS float64 // routeros.above_base_hold_s, -1: unchanged
 	mode       string  // "config": the mode of the config
 }
 
@@ -245,6 +260,10 @@ func (v replayVariant) config(header *Config) (*Config, error) {
 		b := v.idleBase == 1
 		ros.IdleRestoreBase = &b
 	}
+	if v.aboveHoldS >= 0 {
+		h := v.aboveHoldS
+		ros.AboveBaseHoldS = &h
+	}
 	return &cfg, nil
 }
 
@@ -254,6 +273,7 @@ type replayStats struct {
 	writes, failed   int
 	down, up, held   int
 	recover, idle    int
+	aboveHeld        int     // decay episodes above the base rate held by above_base_hold_s
 	sumDl, sumUl     float64 // kbps × seconds, while the limit is known
 	knownS           float64
 	minDl, maxDl     int
@@ -300,8 +320,8 @@ func (s *replayStats) print(name string) {
 	if s.failed > 0 {
 		writes += fmt.Sprintf("(-%d)", s.failed)
 	}
-	fmt.Printf("  %-36s %7.2f %7s %6.0f %6d %6d %6d %6d %6d %9s %9s %7dM %7dM\n",
-		name, s.hours, writes, wph, s.down, s.up, s.recover, s.idle, s.held, mean(s.sumDl), mean(s.sumUl), s.minDl/1000, s.maxDl/1000)
+	fmt.Printf("  %-36s %7.2f %7s %6.0f %6d %6d %6d %6d %6d %6d %9s %9s %7dM %7dM\n",
+		name, s.hours, writes, wph, s.down, s.up, s.recover, s.idle, s.held, s.aboveHeld, mean(s.sumDl), mean(s.sumUl), s.minDl/1000, s.maxDl/1000)
 }
 
 // replayEvent has the fields of all event types.
@@ -456,6 +476,7 @@ func replayROS(path string, v replayVariant) (*replayStats, error) {
 		beforeFailed := core.ros.failed
 		beforeDown, beforeUp, beforeHeld := core.ros.downWrites, core.ros.upWrites, core.ros.held
 		beforeRec, beforeIdle := core.ros.recoverWrites, core.ros.idleWrites
+		beforeAbove := core.ros.aboveHeld
 		switch ev.Type {
 		case recStart:
 			core.Start(ts)
@@ -500,6 +521,7 @@ func replayROS(path string, v replayVariant) (*replayStats, error) {
 		st.held += core.ros.held - beforeHeld
 		st.recover += core.ros.recoverWrites - beforeRec
 		st.idle += core.ros.idleWrites - beforeIdle
+		st.aboveHeld += core.ros.aboveHeld - beforeAbove
 		st.observe(core.ROSApplied())
 		return nil
 	})

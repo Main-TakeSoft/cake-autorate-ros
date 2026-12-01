@@ -333,6 +333,7 @@ func printDefaults() {
 	fmt.Printf("record_max_mb: %d  # stop a recording of record_dir at this size (0: no limit)\n", cfg.RecordMaxMB)
 	fmt.Printf("# status_file: /var/run/cake-autorate/status.json  # status of all links, written each second\n")
 	fmt.Printf("# control_socket: /var/run/cake-autorate/control.sock  # commands: pause, resume, list\n")
+	printROSDefaults() // ROS: ros_config.go
 }
 
 // recordFile makes a new empty recording in the directory dir and returns

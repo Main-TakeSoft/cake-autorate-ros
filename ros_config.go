@@ -69,6 +69,15 @@ type RouterOSConfig struct {
 	// low load (decay), but with up_only_high_load the limit does not
 	// follow it. Default: up_interval_s. 0: off.
 	BaseRecoverIntervalS *float64 `yaml:"base_recover_interval_s" json:"base_recover_interval_s,omitempty"`
+	// AboveBaseHoldS: above the base rate, a decrease at low load (decay,
+	// not bufferbloat) only after this many seconds without high load
+	// (after the last change of the direction and the last sample with
+	// high load), and one step each time, never below the base rate. A
+	// decrease on bufferbloat is not held. Without it, each step above the
+	// base rate at high load gave a second write some seconds later: the
+	// decay of the rate of the algorithm, rounded down to the step.
+	// Default: up_interval_s. 0: off.
+	AboveBaseHoldS *float64 `yaml:"above_base_hold_s" json:"above_base_hold_s,omitempty"`
 	// IdleRestoreBase: in IDLE (no pings, the state before the sleep is
 	// old), set the base rates with one write. Default: true.
 	IdleRestoreBase *bool `yaml:"idle_restore_base" json:"idle_restore_base,omitempty"`
@@ -137,6 +146,10 @@ func (r *RouterOSConfig) applyDefaults() {
 		v := r.UpIntervalS
 		r.BaseRecoverIntervalS = &v
 	}
+	if r.AboveBaseHoldS == nil {
+		v := r.UpIntervalS
+		r.AboveBaseHoldS = &v
+	}
 	if r.IdleRestoreBase == nil {
 		v := true
 		r.IdleRestoreBase = &v
@@ -177,6 +190,9 @@ func (r *RouterOSConfig) validate(c *Config) error {
 	}
 	if v := r.recoverInterval(); v < 0 || (v > 0 && v < secondsDur(r.MinWriteIntervalS)) {
 		return fmt.Errorf("routeros: base_recover_interval_s must be 0 (off) or >= min_write_interval_s")
+	}
+	if r.aboveBaseHold() < 0 {
+		return fmt.Errorf("routeros: above_base_hold_s must not be negative (0: off)")
 	}
 	if r.DownHysteresisKbps < 0 {
 		return fmt.Errorf("routeros: down_hysteresis_kbps must not be negative")
@@ -246,6 +262,15 @@ func (r *RouterOSConfig) recoverInterval() time.Duration {
 	return secondsDur(*r.BaseRecoverIntervalS)
 }
 
+// aboveBaseHold is above_base_hold_s (default: up_interval_s; 0: off). The
+// config of an old recording does not have the key.
+func (r *RouterOSConfig) aboveBaseHold() time.Duration {
+	if r.AboveBaseHoldS == nil {
+		return secondsDur(r.UpIntervalS)
+	}
+	return secondsDur(*r.AboveBaseHoldS)
+}
+
 // idleRestoreBase is idle_restore_base (default: true).
 func (r *RouterOSConfig) idleRestoreBase() bool {
 	return r.IdleRestoreBase == nil || *r.IdleRestoreBase
@@ -279,4 +304,42 @@ func (c *Config) finishRouterOS() error {
 		c.Links[i].PingInterfaceName = ""
 	}
 	return nil
+}
+
+// printROSDefaults prints the section routeros with the defaults, as
+// comments: the section turns the RouterOS mode on (main.go -defaults).
+func printROSDefaults() {
+	r := RouterOSConfig{}
+	r.applyDefaults()
+	fmt.Printf("\n# ── RouterOS mode ─────────────────────────────────────────────────────────\n")
+	fmt.Printf("# The limit of a RouterOS simple queue through the API instead of CAKE on\n")
+	fmt.Printf("# this host. Exactly one link; rates must be multiples of the steps.\n")
+	fmt.Printf("# routeros:\n")
+	fmt.Printf("#   address: %s\n", r.Address)
+	fmt.Printf("#   user: autorate\n")
+	fmt.Printf("#   password_env: ROS_PASSWORD\n")
+	fmt.Printf("#   timeout_ms: %d\n", r.TimeoutMs)
+	fmt.Printf("#   queue: %s\n", r.Queue)
+	fmt.Printf("#   interface: %s\n", r.Interface)
+	fmt.Printf("#   counters_interval_ms: %d\n", r.CountersIntervalMs)
+	fmt.Printf("#   mtu_dl: %d\n", r.MTUDl)
+	fmt.Printf("#   mtu_ul: %d\n", r.MTUUl)
+	fmt.Printf("#   dl_step_kbps: %d\n", r.DlStepKbps)
+	fmt.Printf("#   ul_step_kbps: %d\n", r.UlStepKbps)
+	fmt.Printf("#   min_write_interval_s: %g\n", r.MinWriteIntervalS)
+	fmt.Printf("#   up_interval_s: %g\n", r.UpIntervalS)
+	fmt.Printf("#   up_only_high_load: %t\n", r.UpOnlyHighLoad)
+	fmt.Printf("#   down_hysteresis_kbps: %d\n", r.DownHysteresisKbps)
+	fmt.Printf("#   down_min_load_pct: %g  # 0: off\n", r.DownMinLoadPct)
+	fmt.Printf("#   down_load_window_s: %g\n", r.DownLoadWindowS)
+	fmt.Printf("#   base_recover_interval_s: %g  # default up_interval_s; 0: off\n", *r.BaseRecoverIntervalS)
+	fmt.Printf("#   above_base_hold_s: %g  # decay above base: 1 step after this low load; default up_interval_s; 0: off\n", *r.AboveBaseHoldS)
+	fmt.Printf("#   idle_restore_base: %t\n", *r.IdleRestoreBase)
+	fmt.Printf("#   log_timestamps: %t\n", *r.LogTimestamps)
+	fmt.Printf("#   gate_interface: %s\n", r.GateInterface)
+	fmt.Printf("#   gate_interval_s: %g\n", r.GateIntervalS)
+	fmt.Printf("#   resume_delay_s: %g\n", r.ResumeDelayS)
+	fmt.Printf("#   dry_run: %t\n", r.DryRun)
+	fmt.Printf("#   stop_dl_kbps: %d  # 0: no change at a stop\n", r.StopDlKbps)
+	fmt.Printf("#   stop_ul_kbps: %d\n", r.StopUlKbps)
 }
