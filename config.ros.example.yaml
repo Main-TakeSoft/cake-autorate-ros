@@ -28,6 +28,9 @@ ping_method: icmp-timestamp
 mode: balanced
 
 # Logi: stderr trafia do logu RouterOS (/container logging=yes).
+# Czas w logu: zmienna TZ kontenera (strefa wkompilowana w program), np.
+#   /container envs add list=<lista> key=TZ value=Europe/Warsaw
+# Bez TZ - UTC. Nagrania (record_dir) zawsze w UTC.
 log_to_file: false
 debug: false
 
@@ -52,6 +55,14 @@ routeros:
   min_write_interval_s: 2      # min. odstęp między zapisami (zapis = flash)
   up_interval_s: 45            # +1 krok nie częściej niż co tyle s od zmiany kierunku
   up_only_high_load: true
+  # Powrót do base od dołu: limit < base, obciążenie < high_load_thr, brak
+  # bufferbloat -> +1 krok nie częściej niż co tyle s (domyślnie = up_interval_s,
+  # 0 = wyłączone; nigdy powyżej base).
+  base_recover_interval_s: 45
+  # W IDLE (brak pingów) ustaw base jednym zapisem, jeśli limit != base.
+  idle_restore_base: true
+  # false: bez daty/czasu na początku linii logu (RouterOS/VictoriaLogs dodają własny).
+  log_timestamps: true
   down_hysteresis_kbps: 0      # np. 5000: nie schodź o krok przy drobnym spadku
   # Spadek z powodu bufferbloat tylko przy obciążeniu kierunku >= progu
   # (szczyt z ostatnich down_load_window_s względem limitu). Na LTE opóźnienie
@@ -61,7 +72,7 @@ routeros:
 
   gate_interface: ether1       # zapis tylko, gdy aktywna trasa domyślna wychodzi przez ether1
   gate_interval_s: 5
-  resume_delay_s: 20           # po powrocie LTE: wan-monitor ustawia swój limit, potem przejmujemy
+  resume_delay_s: 20           # po powrocie z WAN2 na LTE: wan-monitor ustawia swój limit, potem przejmujemy
 
   dry_run: true                # najpierw tylko obserwacja!
 

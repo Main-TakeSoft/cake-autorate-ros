@@ -87,15 +87,17 @@ func TestROS_DownMinLoad_DecayNotHeld(t *testing.T) {
 
 func TestROSReplay_Variants(t *testing.T) {
 	cfg := rosTestConfig()
-	v := replayVariant{thrMs: 45, minLoadPct: 50, mode: "latency"}
+	v := replayVariant{thrMs: 45, minLoadPct: 50, recoverS: 90, idleBase: 0, mode: "latency"}
 	got, err := v.config(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Links[0].Download.OWDDeltaDelayThrMs != 45 || got.RouterOS.DownMinLoadPct != 50 || *got.Links[0].Mode != "latency" {
+	if got.Links[0].Download.OWDDeltaDelayThrMs != 45 || got.RouterOS.DownMinLoadPct != 50 || *got.Links[0].Mode != "latency" ||
+		*got.RouterOS.BaseRecoverIntervalS != 90 || *got.RouterOS.IdleRestoreBase {
 		t.Fatalf("variant config: %+v %+v", got.Links[0].Download, got.RouterOS)
 	}
-	if cfg.Links[0].Download.OWDDeltaDelayThrMs == 45 || cfg.RouterOS.DownMinLoadPct == 50 || cfg.Links[0].Mode != nil {
+	if cfg.Links[0].Download.OWDDeltaDelayThrMs == 45 || cfg.RouterOS.DownMinLoadPct == 50 || cfg.Links[0].Mode != nil ||
+		*cfg.RouterOS.BaseRecoverIntervalS != 45 || !*cfg.RouterOS.IdleRestoreBase {
 		t.Fatal("the variant changed the original config")
 	}
 }

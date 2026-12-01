@@ -322,7 +322,7 @@ func TestROSLink_Gate(t *testing.T) {
 	if ev := next(); ev.kind != rosEvObserve || ev.dl != 210000 {
 		t.Fatalf("observe: %+v", ev)
 	}
-	// Failover to the TP-Link.
+	// Failover to WAN2.
 	api.gw, api.limit = "192.168.3.1%ether2", "10M/100M"
 	r.checkGate(ctx, t0.Add(10*time.Second))
 	if ev := next(); ev.kind != rosEvSync || ev.open {
@@ -382,7 +382,7 @@ func TestROS_RecordAndReplay(t *testing.T) {
 	if recd.writes != 1 || recd.down != 1 {
 		t.Fatalf("recorded: %+v", recd)
 	}
-	res, err := replayROS(path, replayVariant{thrMs: -1, minLoadPct: -1, mode: "config"})
+	res, err := replayROS(path, replayVariant{thrMs: -1, minLoadPct: -1, recoverS: -1, idleBase: -1, mode: "config"})
 	if err != nil {
 		t.Fatal(err)
 	}

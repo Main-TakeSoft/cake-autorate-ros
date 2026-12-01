@@ -36,8 +36,10 @@ func runReplay(args []string) int {
 	fs.Var(&configs, "config", "use this config (links and routeros) instead of the config in the recording; repeat for variants")
 	thrs := fs.String("thr", "", "comma-separated owd_delta_delay_thr_ms variants (both directions), e.g. 30,40,50")
 	minLoads := fs.String("minload", "", "comma-separated routeros.down_min_load_pct variants, e.g. 0,30,50")
+	recovers := fs.String("recover", "", "comma-separated routeros.base_recover_interval_s variants (0: off), e.g. 0,45,90")
+	idleBases := fs.String("idlebase", "", "comma-separated routeros.idle_restore_base variants (0 or 1), e.g. 0,1")
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "usage: %s replay [-modes M1,M2] [-config FILE]... [-thr T1,T2] [-minload P1,P2] RECORDING.jsonl[.gz]...\n", os.Args[0])
+		fmt.Fprintf(fs.Output(), "usage: %s replay [-modes M1,M2] [-config FILE]... [-thr T1,T2] [-minload P1,P2] [-recover S1,S2] [-idlebase 0,1] RECORDING.jsonl[.gz]...\n", os.Args[0])
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -68,7 +70,19 @@ func runReplay(args []string) int {
 		return 2
 	}
 
-	// The variants: each config × each threshold × each minimum load.
+	recList, err := parseFloats(*recovers)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: -recover: %v\n", err)
+		return 2
+	}
+	idleList, err := parseFloats(*idleBases)
+	if err != nil || slicesAny(idleList, func(v float64) bool { return v != 0 && v != 1 }) {
+		fmt.Fprintf(os.Stderr, "error: -idlebase: values 0 or 1\n")
+		return 2
+	}
+
+	// The variants: each config × threshold × minimum load × recovery
+	// interval × idle restore × mode.
 	type base struct {
 		label string
 		cfg   *Config // nil: the config of the recording
@@ -91,24 +105,40 @@ func runReplay(args []string) int {
 	if len(loadList) == 0 {
 		loadList = []float64{-1}
 	}
+	if len(recList) == 0 {
+		recList = []float64{-1}
+	}
+	if len(idleList) == 0 {
+		idleList = []float64{-1}
+	}
 	var variants []replayVariant
 	for _, b := range bases {
 		for _, thr := range thrList {
 			for _, ml := range loadList {
-				for _, m := range modeList {
-					v := replayVariant{base: b.cfg, thrMs: thr, minLoadPct: ml, mode: m}
-					parts := []string{m}
-					if b.label != "" {
-						parts = append([]string{b.label}, parts...)
+				for _, rs := range recList {
+					for _, ib := range idleList {
+						for _, m := range modeList {
+							v := replayVariant{base: b.cfg, thrMs: thr, minLoadPct: ml, recoverS: rs, idleBase: ib, mode: m}
+							parts := []string{m}
+							if b.label != "" {
+								parts = append([]string{b.label}, parts...)
+							}
+							if thr >= 0 {
+								parts = append(parts, fmt.Sprintf("thr%g", thr))
+							}
+							if ml >= 0 {
+								parts = append(parts, fmt.Sprintf("ml%g", ml))
+							}
+							if rs >= 0 {
+								parts = append(parts, fmt.Sprintf("rec%g", rs))
+							}
+							if ib >= 0 {
+								parts = append(parts, fmt.Sprintf("idle%g", ib))
+							}
+							v.label = strings.Join(parts, " ")
+							variants = append(variants, v)
+						}
 					}
-					if thr >= 0 {
-						parts = append(parts, fmt.Sprintf("thr%g", thr))
-					}
-					if ml >= 0 {
-						parts = append(parts, fmt.Sprintf("ml%g", ml))
-					}
-					v.label = strings.Join(parts, " ")
-					variants = append(variants, v)
 				}
 			}
 		}
@@ -117,8 +147,8 @@ func runReplay(args []string) int {
 	code := 0
 	for _, path := range fs.Args() {
 		fmt.Printf("%s\n", path)
-		fmt.Printf("  %-28s %7s %7s %6s %6s %6s %6s %9s %9s %8s %8s\n",
-			"variant", "hours", "writes", "w/h", "down", "up", "held", "mean dl", "mean ul", "dl min", "dl max")
+		fmt.Printf("  %-36s %7s %7s %6s %6s %6s %6s %6s %6s %9s %9s %8s %8s\n",
+			"variant", "hours", "writes", "w/h", "down", "up", "rec", "idle", "held", "mean dl", "mean ul", "dl min", "dl max")
 		rec, err := replayROSRecorded(path)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %s: %v\n", path, err)
@@ -144,6 +174,15 @@ type stringList []string
 func (l *stringList) String() string     { return strings.Join(*l, ",") }
 func (l *stringList) Set(v string) error { *l = append(*l, v); return nil }
 
+func slicesAny(l []float64, f func(float64) bool) bool {
+	for _, v := range l {
+		if f(v) {
+			return true
+		}
+	}
+	return false
+}
+
 func parseFloats(s string) ([]float64, error) {
 	if s == "" {
 		return nil, nil
@@ -165,6 +204,8 @@ type replayVariant struct {
 	base       *Config // nil: the config of the recording
 	thrMs      float64 // owd_delta_delay_thr_ms, -1: unchanged
 	minLoadPct float64 // routeros.down_min_load_pct, -1: unchanged
+	recoverS   float64 // routeros.base_recover_interval_s, -1: unchanged
+	idleBase   float64 // routeros.idle_restore_base (0, 1), -1: unchanged
 	mode       string  // "config": the mode of the config
 }
 
@@ -196,6 +237,14 @@ func (v replayVariant) config(header *Config) (*Config, error) {
 			ros.DownLoadWindowS = 5
 		}
 	}
+	if v.recoverS >= 0 {
+		r := v.recoverS
+		ros.BaseRecoverIntervalS = &r
+	}
+	if v.idleBase >= 0 {
+		b := v.idleBase == 1
+		ros.IdleRestoreBase = &b
+	}
 	return &cfg, nil
 }
 
@@ -204,6 +253,7 @@ type replayStats struct {
 	hours            float64
 	writes, failed   int
 	down, up, held   int
+	recover, idle    int
 	sumDl, sumUl     float64 // kbps × seconds, while the limit is known
 	knownS           float64
 	minDl, maxDl     int
@@ -250,8 +300,8 @@ func (s *replayStats) print(name string) {
 	if s.failed > 0 {
 		writes += fmt.Sprintf("(-%d)", s.failed)
 	}
-	fmt.Printf("  %-28s %7.2f %7s %6.0f %6d %6d %6d %9s %9s %7dM %7dM\n",
-		name, s.hours, writes, wph, s.down, s.up, s.held, mean(s.sumDl), mean(s.sumUl), s.minDl/1000, s.maxDl/1000)
+	fmt.Printf("  %-36s %7.2f %7s %6.0f %6d %6d %6d %6d %6d %9s %9s %7dM %7dM\n",
+		name, s.hours, writes, wph, s.down, s.up, s.recover, s.idle, s.held, mean(s.sumDl), mean(s.sumUl), s.minDl/1000, s.maxDl/1000)
 }
 
 // replayEvent has the fields of all event types.
@@ -405,6 +455,7 @@ func replayROS(path string, v replayVariant) (*replayStats, error) {
 		before := core.ros.writes
 		beforeFailed := core.ros.failed
 		beforeDown, beforeUp, beforeHeld := core.ros.downWrites, core.ros.upWrites, core.ros.held
+		beforeRec, beforeIdle := core.ros.recoverWrites, core.ros.idleWrites
 		switch ev.Type {
 		case recStart:
 			core.Start(ts)
@@ -447,6 +498,8 @@ func replayROS(path string, v replayVariant) (*replayStats, error) {
 		st.down += core.ros.downWrites - beforeDown
 		st.up += core.ros.upWrites - beforeUp
 		st.held += core.ros.held - beforeHeld
+		st.recover += core.ros.recoverWrites - beforeRec
+		st.idle += core.ros.idleWrites - beforeIdle
 		st.observe(core.ROSApplied())
 		return nil
 	})

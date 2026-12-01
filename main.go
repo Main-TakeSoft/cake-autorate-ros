@@ -85,6 +85,7 @@ func main() {
 		os.Exit(1)
 	}
 	defer logger.Close()
+	rosSetupLogger(logger, cfg) // ROS: ros_log.go (TZ, log_timestamps)
 
 	logger.Infof("cake-autorate-go %s starting (%d link(s))", version, len(cfg.Links))
 	for _, w := range cfg.Warnings() {
@@ -347,7 +348,7 @@ func recordFile(dir string, now time.Time) (string, error) {
 	if !fi.IsDir() {
 		return "", fmt.Errorf("record_dir %s is not a directory", dir)
 	}
-	base := filepath.Join(dir, "cake-autorate-"+now.Format("20060102-150405"))
+	base := filepath.Join(dir, "cake-autorate-"+now.UTC().Format("20060102-150405")) // ROS: UTC (TZ only for the log)
 	for i := 1; i <= 100; i++ {
 		path := base + ".jsonl.gz"
 		if i > 1 {

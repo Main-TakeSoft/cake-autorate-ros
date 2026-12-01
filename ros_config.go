@@ -62,6 +62,19 @@ type RouterOSConfig struct {
 	// the delay also jumps without traffic: this is not a queue.
 	DownMinLoadPct  float64 `yaml:"down_min_load_pct" json:"down_min_load_pct"`
 	DownLoadWindowS float64 `yaml:"down_load_window_s" json:"down_load_window_s"`
+	// BaseRecoverIntervalS: below the base rate, without high load and
+	// without bufferbloat, one step up toward the base rate at most each
+	// this many seconds (after the last change of the direction and the
+	// last bufferbloat). The rate of the algorithm goes to the base rate at
+	// low load (decay), but with up_only_high_load the limit does not
+	// follow it. Default: up_interval_s. 0: off.
+	BaseRecoverIntervalS *float64 `yaml:"base_recover_interval_s" json:"base_recover_interval_s,omitempty"`
+	// IdleRestoreBase: in IDLE (no pings, the state before the sleep is
+	// old), set the base rates with one write. Default: true.
+	IdleRestoreBase *bool `yaml:"idle_restore_base" json:"idle_restore_base,omitempty"`
+	// LogTimestamps: the date and time at the start of each log line.
+	// RouterOS and the log collectors add their own time. Default: true.
+	LogTimestamps *bool `yaml:"log_timestamps" json:"log_timestamps,omitempty"`
 
 	// Gate: the program writes only while the active default route goes
 	// out through GateInterface.
@@ -120,6 +133,18 @@ func (r *RouterOSConfig) applyDefaults() {
 	if r.DownLoadWindowS == 0 {
 		r.DownLoadWindowS = 5
 	}
+	if r.BaseRecoverIntervalS == nil {
+		v := r.UpIntervalS
+		r.BaseRecoverIntervalS = &v
+	}
+	if r.IdleRestoreBase == nil {
+		v := true
+		r.IdleRestoreBase = &v
+	}
+	if r.LogTimestamps == nil {
+		v := true
+		r.LogTimestamps = &v
+	}
 	if r.GateInterface == "" {
 		r.GateInterface = r.Interface
 	}
@@ -149,6 +174,9 @@ func (r *RouterOSConfig) validate(c *Config) error {
 	}
 	if r.DownMinLoadPct < 0 || r.DownMinLoadPct > 100 || r.DownLoadWindowS < 0 {
 		return fmt.Errorf("routeros: down_min_load_pct must be 0 to 100, down_load_window_s not negative")
+	}
+	if v := r.recoverInterval(); v < 0 || (v > 0 && v < secondsDur(r.MinWriteIntervalS)) {
+		return fmt.Errorf("routeros: base_recover_interval_s must be 0 (off) or >= min_write_interval_s")
 	}
 	if r.DownHysteresisKbps < 0 {
 		return fmt.Errorf("routeros: down_hysteresis_kbps must not be negative")
@@ -207,6 +235,20 @@ func (r *RouterOSConfig) password() (string, error) {
 		return p, nil
 	}
 	return r.Password, nil
+}
+
+// recoverInterval is base_recover_interval_s (default: up_interval_s; 0:
+// off). The config of an old recording does not have the key.
+func (r *RouterOSConfig) recoverInterval() time.Duration {
+	if r.BaseRecoverIntervalS == nil {
+		return secondsDur(r.UpIntervalS)
+	}
+	return secondsDur(*r.BaseRecoverIntervalS)
+}
+
+// idleRestoreBase is idle_restore_base (default: true).
+func (r *RouterOSConfig) idleRestoreBase() bool {
+	return r.IdleRestoreBase == nil || *r.IdleRestoreBase
 }
 
 func (r *RouterOSConfig) timeout() time.Duration {

@@ -15,11 +15,14 @@ Sterownik limitu łącza LTE dla **MikroTik RouterOS** (RB5009, RouterOS 7.2x), 
 | Funkcja | Opis |
 |---|---|
 | Backend RouterOS | Liczniki `rx-byte`/`tx-byte` interfejsu (domyślnie `ether1`, co 500 ms) i zapis `max-limit=UL/DL` simple queue (domyślnie `wan`) jednym poleceniem. Dwa połączenia API (odczyt / zapis), deadline na każde wywołanie, ponowne łączenie. |
-| Krok i ogranicznik zapisów | Limit jest wielokrotnością kroku (DL 20M, UL 5M). W dół od razu do wartości zaokrąglonej w dół (kilka kroków naraz), ale nie częściej niż co `min_write_interval_s`. W górę o jeden krok, tylko przy wysokim obciążeniu, nie częściej niż co `up_interval_s` od ostatniej zmiany kierunku. |
+| Krok i ogranicznik zapisów | Limit jest wielokrotnością kroku (DL 20M, UL 5M). W dół od razu do wartości zaokrąglonej w dół (kilka kroków naraz), ale nie częściej niż co `min_write_interval_s`. W górę o jeden krok, przy wysokim obciążeniu, nie częściej niż co `up_interval_s` od ostatniej zmiany kierunku. |
+| Powrót do `base` od dołu | Gdy limit < `base`, obciążenie poniżej `high_load_thr` i brak bufferbloat (ani w oknie opóźnień, ani w ostatnich `base_recover_interval_s`) — +1 krok w stronę `base`, nie częściej niż co `base_recover_interval_s` (domyślnie = `up_interval_s`; 0 = wyłączone), nigdy powyżej `base`. Odpowiednik upstreamowego `shaper_rate_adjust_up_load_low`: bez tego przy `up_only_high_load` limit po spadkach zostawał nisko aż do następnego wysokiego obciążenia. Bufferbloat wstrzymany przez `down_min_load_pct` nie blokuje powrotu. W logu: `[dl] up: recover to base 200000 kbps (1 step; load 3%)`. |
+| `idle_restore_base` | W IDLE (brak pingów, stan sprzed snu nieaktualny) — jeśli limit ≠ `base`, ustawienie `base` obu kierunków jednym zapisem (także z góry). Przy zamkniętej bramce zapis czeka na jej otwarcie. Domyślnie `true`; ma pierwszeństwo przed `min_shaper_rates_enforcement`. W logu: `[dl] idle: restore base 200000 kbps (state IDLE)`. |
 | Obciążenie względem faktycznego limitu | Algorytm liczy obciążenie względem ustawionego limitu, a nie własnej stawki; jego stawka jest najwyżej krok powyżej limitu. Błąd zapisu = brak zmiany. |
-| Bramka „aktywne łącze” | Zapis tylko, gdy aktywna trasa `0.0.0.0/0` wychodzi przez `gate_interface` (`immediate-gw` = `…%ether1`). Po przełączeniu na TP-Link — wstrzymanie (limit ustawia `wan-monitor`). Po powrocie LTE: odczekanie `resume_delay_s`, przejęcie bieżącego limitu, reset bazowych opóźnień. Zmiana limitu przez inny program jest wykrywana i przejmowana. |
+| Bramka „aktywne łącze” | Zapis tylko, gdy aktywna trasa `0.0.0.0/0` wychodzi przez `gate_interface` (`immediate-gw` = `…%ether1`). Po przełączeniu na WAN2 — wstrzymanie (limit ustawia `wan-monitor`). Po powrocie LTE: odczekanie `resume_delay_s`, przejęcie bieżącego limitu, reset bazowych opóźnień. Profil WAN2 (sterowanie limitem na łączu zapasowym) — później. Zmiana limitu przez inny program jest wykrywana i przejmowana. |
 | `down_min_load_pct` | Spadek z powodu bufferbloat tylko, gdy szczytowe obciążenie kierunku z ostatnich `down_load_window_s` (domyślnie 5 s) względem limitu ≥ progu. Na LTE opóźnienie skacze też bez ruchu (to nie bufor). Szczyt z okna, a nie bieżąca próbka: przy nagłym spadku pojemności bieżące obciążenie też spada, a spadek limitu jest wtedy potrzebny. Wstrzymane spadki: w logu `held` (najwyżej linia na minutę). Spadek do `base` (decay) nie jest wstrzymywany. Domyślnie 0 (wyłączone). |
 | `dry_run` | Zamiast zapisu log `DRY: … max-limit=…`, zapis uznawany za udany. Uwaga: realny limit się nie zmienia, więc obciążenie względem symulowanego limitu jest zaniżone — tryb do oceny decyzji i liczby zapisów, nie przepustowości. |
+| Czas w logu | Strefa czasowa wkompilowana (`time/tzdata`) — obraz nie potrzebuje pakietu `tzdata`; zmienna `TZ` (np. `Europe/Warsaw`) ustawia czas w logu. Nagrania (`rec/`) zostają w UTC (nazwa pliku i `start` w nagłówku; zdarzenia mają czas względny). `log_timestamps: false` wyłącza datę/czas na początku linii (RouterOS i VictoriaLogs dodają własny). |
 | MTU z YAML | `mtu_dl`/`mtu_ul` zamiast odczytu z sysfs. |
 | Nagrywanie | Upstreamowe `record_dir`/`--record` + zdarzenia `ros_sync` (bramka, limit na kolejce) i `ros_write` (zapis + wynik). |
 | `replay` | Porównanie trybów offline na nagraniu (patrz niżej). |
@@ -32,7 +35,8 @@ Nowy kod jest w plikach `ros_*.go`. W plikach upstreamu tylko krótkie haki z ko
 | `core.go` | pole `ros`; `rosFlush` po `HandleRate`/`HandlePing`; obciążenie względem `loadBaseKbps`; `applyRate` nie woła `SetRate` w trybie ROS |
 | `config.go` | pole `RouterOS` (`routeros:`), wywołanie `finishRouterOS` w `LoadConfig` |
 | `controller.go` | pole `ros`, `initROS` w `NewLinkController`, monitor przez API, zdarzenia ROS w pętli, `rosStop`, `SetRate`/`InvalidateShaper` bez shapera |
-| `main.go` | podkomenda `replay`; bez reguł `ip rule` (pinner) w trybie ROS |
+| `main.go` | podkomenda `replay`; bez reguł `ip rule` (pinner) w trybie ROS; `rosSetupLogger` (strefa, `log_timestamps`); nazwa nagrania w UTC |
+| `recorder.go` | `start` w nagłówku nagrania w UTC |
 
 Usunięte: workflowy OpenWrt/release upstreamu (`openwrt.yml`, `package.yml`, `release.yml`). `build.yml` (testy) zostaje.
 
@@ -67,6 +71,7 @@ Szkic — do sprawdzenia składni na 7.2x:
 
 # kontener
 /container envs add list=autorate key=ROS_PASSWORD value=...
+/container envs add list=autorate key=TZ value=Europe/Warsaw   # czas lokalny w logu
 /container mounts add list=autorate-dane src=usb-kontenery/autorate-dane dst=/data
 /container add remote-image=ghcr.io/main-takesoft/cake-autorate-ros:latest \
     interface=veth-kontenery root-dir=usb-kontenery/autorate envlist=autorate \
@@ -93,10 +98,12 @@ cake-autorate-ros replay -modes latency,balanced,bandwidth /data/rec/cake-autora
 cake-autorate-ros replay -config inny.yaml -modes config plik.jsonl.gz   # inne kroki/interwały
 # siatka wariantów: progi opóźnienia (ms, oba kierunki) × down_min_load_pct × tryby
 cake-autorate-ros replay -modes balanced -thr 30,40,50 -minload 0,30,50 plik.jsonl.gz
+# powrót do base od dołu (s, 0 = wył.) × przywracanie base w IDLE (0/1)
+cake-autorate-ros replay -modes config -recover 0,45,90 -idlebase 0,1 plik.jsonl.gz
 # -config można powtórzyć: każdy plik to osobny wariant (etykieta = nazwa pliku)
 ```
 
-Dla każdego pliku: wiersz `recorded` (faktyczne zapisy) i po wierszu na wariant: liczba zapisów, zapisy/h, w dół/w górę, `held` (spadki wstrzymane przez `down_min_load_pct`), średni limit DL/UL ważony czasem, min/max DL. **To porównanie kontrfaktyczne**: pingi i ruch w nagraniu powstały pod faktycznym limitem, więc pokazuje kierunek decyzji i liczbę zapisów każdego trybu, nie opóźnienie, jakie by dał. Uruchamiać na Linuksie (upstream nie buduje się na Windows) albo w kontenerze: `/container shell autorate`.
+Dla każdego pliku: wiersz `recorded` (faktyczne zapisy) i po wierszu na wariant: liczba zapisów, zapisy/h, w dół/w górę, `rec` (kroki powrotu do `base`, zawarte w „w górę”), `idle` (kierunki ustawione na `base` w IDLE), `held` (spadki wstrzymane przez `down_min_load_pct`), średni limit DL/UL ważony czasem, min/max DL. **To porównanie kontrfaktyczne**: pingi i ruch w nagraniu powstały pod faktycznym limitem, więc pokazuje kierunek decyzji i liczbę zapisów każdego trybu, nie opóźnienie, jakie by dał. Uruchamiać na Linuksie (upstream nie buduje się na Windows) albo w kontenerze: `/container shell autorate`.
 
 ## Rozwój
 

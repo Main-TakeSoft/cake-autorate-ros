@@ -26,6 +26,14 @@ import (
 //     steps at once), at most one write each min_write_interval_s.
 //   - Up: when R reaches the next step, at high load (against A), one step,
 //     at most each up_interval_s after the last change of the direction.
+//   - Recovery: below the base rate, without high load and without
+//     bufferbloat, one step toward the base rate, at most each
+//     base_recover_interval_s (never above the base rate). Without it, with
+//     up_only_high_load, the limit stays low after a decrease until the
+//     next high load (upstream moves the rate toward the base rate at low
+//     load in both directions).
+//   - IDLE (idle_restore_base): the base rates with one write. In IDLE there
+//     are no pings, and the limit before the sleep is old.
 //   - One write sets the two directions (max-limit=UL/DL).
 //   - A failed write changes nothing: R goes back to A.
 //   - No writes while the gate is closed (another link is active, or the
@@ -47,6 +55,8 @@ type rosState struct {
 	downHysteresisKbp float64
 	downMinLoad       float64 // fraction, 0: off
 	downLoadWindow    time.Duration
+	recoverInterval   time.Duration // 0: no recovery
+	idleRestoreBase   bool
 
 	// samples are the throughput samples of the last downLoadWindow.
 	samples []rosSample
@@ -58,11 +68,20 @@ type rosState struct {
 	applied    [2]int
 	lastWrite  time.Time
 	lastChange [2]time.Time
+	// lastBB is the time of the last bufferbloat of each direction that
+	// down_min_load_pct does not hold (it blocks the recovery).
+	lastBB [2]time.Time
+	// idlePending: Core was in IDLE, the base rates are not written yet.
+	idlePending bool
 
 	writes     int
 	failed     int
 	downWrites int
 	upWrites   int
+	// recoverWrites: increases toward the base rate (also in upWrites).
+	recoverWrites int
+	// idleWrites: changes of a direction to the base rate in IDLE.
+	idleWrites int
 	// held: decreases on bufferbloat that down_min_load_pct held back.
 	held         int
 	heldLoggedAt time.Time
@@ -86,6 +105,8 @@ type rosWhy struct {
 	rttPings     int     // pings above the threshold with RTT/2
 	overThr      map[string]int
 	achievedKbps float64 // at the last decrease
+	recover      bool    // the change is a step toward the base rate
+	idle         bool    // the change is the base rate after IDLE
 }
 
 type rosSample struct {
@@ -159,6 +180,9 @@ func (c *Core) rosAfterPing(p PingResult) {
 				}
 			}
 			if ds.lastBBTime.Equal(p.Timestamp) {
+				if s.downMinLoad == 0 || s.peakLoad(dirIdx(dir)) >= s.downMinLoad {
+					s.lastBB[dirIdx(dir)] = p.Timestamp
+				}
 				w.bbDecreases++
 				w.windowCount = ds.delayWindowCount
 				w.achievedKbps = ds.achievedKbps
@@ -175,14 +199,19 @@ func (c *Core) rosAfterPing(p PingResult) {
 func (w *rosWhy) describe(c *Core, dir Direction, from, to int) string {
 	ds := c.getDirState(dir)
 	var b strings.Builder
+	base := c.link.DirConfig(dir).BaseRateKbps
 	switch {
+	case w.idle:
+		fmt.Fprintf(&b, "idle: restore base %d kbps (state %s)", base, c.state)
+	case to > from && w.recover:
+		fmt.Fprintf(&b, "up: recover to base %d kbps (1 step; load %.0f%%)", base, 100*ds.loadPercent)
 	case to > from:
 		fmt.Fprintf(&b, "up: high load %.0f%%", 100*ds.loadPercent)
 	case w.bbDecreases > 0:
 		fmt.Fprintf(&b, "down: bufferbloat, %d decreases, window %d/%d (thr %d), achieved %.0f kbps",
 			w.bbDecreases, w.windowCount, len(ds.delayWindow), c.cfg.BufferbloatDetectionThr, w.achievedKbps)
 	case w.decays > 0:
-		fmt.Fprintf(&b, "down: decay to base %d kbps (%d steps)", c.link.DirConfig(dir).BaseRateKbps, w.decays)
+		fmt.Fprintf(&b, "down: decay to base %d kbps (%d steps)", base, w.decays)
 	default:
 		fmt.Fprintf(&b, "down: rate reset (state %s)", c.state)
 	}
@@ -221,6 +250,8 @@ func (c *Core) EnableROS(r *RouterOSConfig) {
 		downHysteresisKbp: float64(r.DownHysteresisKbps),
 		downMinLoad:       r.DownMinLoadPct / 100,
 		downLoadWindow:    secondsDur(r.DownLoadWindowS),
+		recoverInterval:   r.recoverInterval(),
+		idleRestoreBase:   r.idleRestoreBase(),
 	}
 }
 
@@ -297,6 +328,15 @@ func (c *Core) rosFlush(now time.Time) {
 	if !s.known {
 		return
 	}
+	if c.state == StateIdle {
+		s.idlePending = true
+		// The causes from before the sleep are old.
+		s.why = [2]rosWhy{}
+	} else if !s.open || s.why[0].bbDecreases > 0 || s.why[1].bbDecreases > 0 {
+		// Awake again: with the gate closed, the limit is taken over at
+		// the gate; with bufferbloat, the normal control decides.
+		s.idlePending = false
+	}
 	if !s.open {
 		// No writes: the algorithm stays at the applied limit.
 		c.dl.shaperRateKbps = float64(s.applied[0])
@@ -304,8 +344,9 @@ func (c *Core) rosFlush(now time.Time) {
 		return
 	}
 
+	restore := s.idleRestoreBase && s.idlePending
 	target := s.applied
-	var down, up [2]bool
+	var down, up, rec, idle [2]bool
 	for _, dir := range Directions() {
 		i := dirIdx(dir)
 		ds := c.getDirState(dir)
@@ -318,6 +359,14 @@ func (c *Core) rosFlush(now time.Time) {
 		minQ := ceilStep(float64(dc.MinRateKbps), step)
 		maxQ := floorStep(float64(dc.MaxRateKbps), step)
 		upQ := floorStep(float64(a), step) + step
+
+		if restore {
+			if a != dc.BaseRateKbps {
+				target[i] = dc.BaseRateKbps
+				idle[i] = true
+			}
+			continue
+		}
 
 		// R is at most one step above the applied limit.
 		if ds.shaperRateKbps > float64(upQ) {
@@ -349,18 +398,22 @@ func (c *Core) rosFlush(now time.Time) {
 				target[i] = q
 				down[i] = true
 			}
-		case r >= float64(upQ) && upQ <= maxQ:
-			if s.upOnlyHighLoad && ds.loadPercent < c.cfg.HighLoadThr {
-				continue
+		case upQ <= maxQ:
+			highLoad := ds.loadPercent >= c.cfg.HighLoadThr
+			if r >= float64(upQ) && (highLoad || !s.upOnlyHighLoad) && now.Sub(s.lastChange[i]) >= s.upInterval {
+				target[i] = upQ
+				up[i] = true
+			} else if !highLoad && upQ <= dc.BaseRateKbps && r >= float64(a) && s.canRecover(c, ds, i, now) {
+				target[i] = upQ
+				up[i] = true
+				rec[i] = true
 			}
-			if now.Sub(s.lastChange[i]) < s.upInterval {
-				continue
-			}
-			target[i] = upQ
-			up[i] = true
 		}
 	}
 	if target == s.applied {
+		if restore && c.state != StateIdle {
+			s.idlePending = false
+		}
 		return
 	}
 	if !s.lastWrite.IsZero() && now.Sub(s.lastWrite) < s.minWriteInterval {
@@ -369,6 +422,10 @@ func (c *Core) rosFlush(now time.Time) {
 	la, ok := c.act.(LimitActuator)
 	if !ok {
 		return
+	}
+	for i := range target {
+		s.why[i].recover = rec[i]
+		s.why[i].idle = idle[i]
 	}
 	s.lastWrite = now
 	s.writes++
@@ -395,6 +452,12 @@ func (c *Core) rosFlush(now time.Time) {
 		if up[i] {
 			s.upWrites++
 		}
+		if rec[i] {
+			s.recoverWrites++
+		}
+		if idle[i] {
+			s.idleWrites++
+		}
 		s.lastChange[i] = now
 		c.getDirState(dir).shaperRateKbps = float64(target[i])
 		ds := c.getDirState(dir)
@@ -402,4 +465,18 @@ func (c *Core) rosFlush(now time.Time) {
 		ds.rateChanges++
 	}
 	s.applied = target
+	if restore && c.state != StateIdle {
+		s.idlePending = false
+	}
+}
+
+// canRecover reports whether direction i can go one step toward the base
+// rate: RUNNING (the delays are measured), the interval after the last
+// change and after the last bufferbloat, and no bufferbloat in the delay
+// window now.
+func (s *rosState) canRecover(c *Core, ds *dirState, i int, now time.Time) bool {
+	return s.recoverInterval > 0 && c.state == StateRunning &&
+		now.Sub(s.lastChange[i]) >= s.recoverInterval &&
+		now.Sub(s.lastBB[i]) >= s.recoverInterval &&
+		ds.delayWindowCount < c.cfg.BufferbloatDetectionThr
 }

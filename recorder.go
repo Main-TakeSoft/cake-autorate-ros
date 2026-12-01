@@ -230,7 +230,7 @@ func newRecorderAt(path string, maxBytes int64, cfg *Config, start time.Time, lo
 		Type:           recHeader,
 		FormatVersion:  recordFormatVersion,
 		ProgramVersion: version,
-		Start:          r.start.Format(time.RFC3339Nano),
+		Start:          r.start.UTC().Format(time.RFC3339Nano), // ROS: UTC (TZ only for the log)
 		Config:         cfg,
 	})
 
