@@ -23,6 +23,13 @@ jobs:
       - name: Run tests
         run: go test -v -race -count=1 ./...
 
+      # The runners have umask 022, Debian users 002 (user private groups):
+      # then t.TempDir is group-writable, and a test that needs a private
+      # directory must not depend on the umask of the runner. Without
+      # -race: this step checks permissions, not data races.
+      - name: Tests with umask 002
+        run: umask 002 && go test -count=1 ./...
+
       # OpenWrt also runs on 32-bit targets: the code and the tests must
       # build there.
       - name: Vet for 32 bit
