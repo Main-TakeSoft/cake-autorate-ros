@@ -16,6 +16,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -39,8 +40,11 @@ func runReplay(args []string) int {
 	recovers := fs.String("recover", "", "comma-separated routeros.base_recover_interval_s variants (0: off), e.g. 0,45,90")
 	idleBases := fs.String("idlebase", "", "comma-separated routeros.idle_restore_base variants (0 or 1), e.g. 0,1")
 	aboveHolds := fs.String("abovehold", "", "comma-separated routeros.above_base_hold_s variants (0: off), e.g. 0,45,90")
+	minHighs := fs.String("minhigh", "", "comma-separated routeros.above_base_min_high_s variants (0: off), e.g. 0,10,15,20")
+	recoverFulls := fs.String("recoverfull", "", "comma-separated routeros.base_recover_full_after_s variants (0: off), e.g. 0,60,90,180")
+	replMins := fs.String("replmin", "", "comma-separated routeros.reflector_replace_min_interval_s variants (0: off), e.g. 0,30")
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "usage: %s replay [-modes M1,M2] [-config FILE]... [-thr T1,T2] [-minload P1,P2] [-recover S1,S2] [-idlebase 0,1] [-abovehold S1,S2] RECORDING.jsonl[.gz]...\n", os.Args[0])
+		fmt.Fprintf(fs.Output(), "usage: %s replay [-modes M1,M2] [-config FILE]... [-thr T1,T2] [-minload P1,P2] [-recover S1,S2] [-idlebase 0,1] [-abovehold S1,S2] [-minhigh S1,S2] [-recoverfull S1,S2] [-replmin S1,S2] RECORDING.jsonl[.gz]...\n", os.Args[0])
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -60,35 +64,25 @@ func runReplay(args []string) int {
 			return 2
 		}
 	}
-	thrList, err := parseFloats(*thrs)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: -thr: %v\n", err)
-		return 2
+	// The variants: each config × each value of each flag × mode. A flag
+	// without values keeps the key of the config.
+	type dim struct {
+		flag, label string
+		vals        *string
+		set         func(*replayVariant, float64)
+		check       func(float64) bool
 	}
-	loadList, err := parseFloats(*minLoads)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: -minload: %v\n", err)
-		return 2
-	}
-
-	recList, err := parseFloats(*recovers)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: -recover: %v\n", err)
-		return 2
-	}
-	idleList, err := parseFloats(*idleBases)
-	if err != nil || slicesAny(idleList, func(v float64) bool { return v != 0 && v != 1 }) {
-		fmt.Fprintf(os.Stderr, "error: -idlebase: values 0 or 1\n")
-		return 2
-	}
-	holdList, err := parseFloats(*aboveHolds)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: -abovehold: %v\n", err)
-		return 2
+	dims := []dim{
+		{"thr", "thr", thrs, func(v *replayVariant, x float64) { v.thrMs = x }, nil},
+		{"minload", "ml", minLoads, func(v *replayVariant, x float64) { v.minLoadPct = x }, nil},
+		{"recover", "rec", recovers, func(v *replayVariant, x float64) { v.recoverS = x }, nil},
+		{"idlebase", "idle", idleBases, func(v *replayVariant, x float64) { v.idleBase = x }, func(x float64) bool { return x == 0 || x == 1 }},
+		{"abovehold", "ah", aboveHolds, func(v *replayVariant, x float64) { v.aboveHoldS = x }, nil},
+		{"minhigh", "mh", minHighs, func(v *replayVariant, x float64) { v.minHighS = x }, nil},
+		{"recoverfull", "rf", recoverFulls, func(v *replayVariant, x float64) { v.recoverFullS = x }, nil},
+		{"replmin", "rm", replMins, func(v *replayVariant, x float64) { v.replMinS = x }, nil},
 	}
 
-	// The variants: each config × threshold × minimum load × recovery
-	// interval × idle restore × hold above the base rate × mode.
 	type base struct {
 		label string
 		cfg   *Config // nil: the config of the recording
@@ -105,64 +99,55 @@ func runReplay(args []string) int {
 			bases = append(bases, base{strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)), c})
 		}
 	}
-	if len(thrList) == 0 {
-		thrList = []float64{-1}
+	type partial struct {
+		v     replayVariant
+		parts []string // the label of the config, then the flags
 	}
-	if len(loadList) == 0 {
-		loadList = []float64{-1}
+	var ps []partial
+	for _, b := range bases {
+		ps = append(ps, partial{v: newReplayVariant(b.cfg), parts: []string{b.label}})
 	}
-	if len(recList) == 0 {
-		recList = []float64{-1}
-	}
-	if len(idleList) == 0 {
-		idleList = []float64{-1}
-	}
-	if len(holdList) == 0 {
-		holdList = []float64{-1}
+	for _, d := range dims {
+		vals, err := parseFloats(*d.vals)
+		if err == nil && d.check != nil && slicesAny(vals, func(x float64) bool { return !d.check(x) }) {
+			err = fmt.Errorf("values 0 or 1")
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: -%s: %v\n", d.flag, err)
+			return 2
+		}
+		if len(vals) == 0 {
+			continue
+		}
+		var next []partial
+		for _, p := range ps {
+			for _, x := range vals {
+				q := partial{v: p.v, parts: append(append([]string(nil), p.parts...), fmt.Sprintf("%s%g", d.label, x))}
+				d.set(&q.v, x)
+				next = append(next, q)
+			}
+		}
+		ps = next
 	}
 	var variants []replayVariant
-	for _, b := range bases {
-		for _, thr := range thrList {
-			for _, ml := range loadList {
-				for _, rs := range recList {
-					for _, ib := range idleList {
-						for _, ah := range holdList {
-							for _, m := range modeList {
-								v := replayVariant{base: b.cfg, thrMs: thr, minLoadPct: ml, recoverS: rs, idleBase: ib, aboveHoldS: ah, mode: m}
-								parts := []string{m}
-								if b.label != "" {
-									parts = append([]string{b.label}, parts...)
-								}
-								if thr >= 0 {
-									parts = append(parts, fmt.Sprintf("thr%g", thr))
-								}
-								if ml >= 0 {
-									parts = append(parts, fmt.Sprintf("ml%g", ml))
-								}
-								if rs >= 0 {
-									parts = append(parts, fmt.Sprintf("rec%g", rs))
-								}
-								if ib >= 0 {
-									parts = append(parts, fmt.Sprintf("idle%g", ib))
-								}
-								if ah >= 0 {
-									parts = append(parts, fmt.Sprintf("ah%g", ah))
-								}
-								v.label = strings.Join(parts, " ")
-								variants = append(variants, v)
-							}
-						}
-					}
-				}
+	for _, p := range ps {
+		for _, m := range modeList {
+			v := p.v
+			v.mode = m
+			parts := []string{m}
+			if p.parts[0] != "" {
+				parts = append([]string{p.parts[0]}, parts...)
 			}
+			v.label = strings.Join(append(parts, p.parts[1:]...), " ")
+			variants = append(variants, v)
 		}
 	}
 
 	code := 0
 	for _, path := range fs.Args() {
 		fmt.Printf("%s\n", path)
-		fmt.Printf("  %-36s %7s %7s %6s %6s %6s %6s %6s %6s %6s %9s %9s %8s %8s\n",
-			"variant", "hours", "writes", "w/h", "down", "up", "rec", "idle", "held", "ahold", "mean dl", "mean ul", "dl min", "dl max")
+		fmt.Printf("  %-40s %6s %7s %5s %5s %5s %5s %5s %5s %5s %5s %5s %5s %8s %8s %7s %7s\n",
+			"variant", "hours", "writes", "w/h", "down", "up", "rec", "rfull", "idle", "held", "ahold", "mhold", "repl", "mean dl", "mean ul", "dl min", "dl max")
 		rec, err := replayROSRecorded(path)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %s: %v\n", path, err)
@@ -214,14 +199,23 @@ func parseFloats(s string) ([]float64, error) {
 
 // replayVariant is a config variant of a replay.
 type replayVariant struct {
-	label      string
-	base       *Config // nil: the config of the recording
-	thrMs      float64 // owd_delta_delay_thr_ms, -1: unchanged
-	minLoadPct float64 // routeros.down_min_load_pct, -1: unchanged
-	recoverS   float64 // routeros.base_recover_interval_s, -1: unchanged
-	idleBase   float64 // routeros.idle_restore_base (0, 1), -1: unchanged
-	aboveHoldS float64 // routeros.above_base_hold_s, -1: unchanged
-	mode       string  // "config": the mode of the config
+	label        string
+	base         *Config // nil: the config of the recording
+	thrMs        float64 // owd_delta_delay_thr_ms, -1: unchanged
+	minLoadPct   float64 // routeros.down_min_load_pct, -1: unchanged
+	recoverS     float64 // routeros.base_recover_interval_s, -1: unchanged
+	idleBase     float64 // routeros.idle_restore_base (0, 1), -1: unchanged
+	aboveHoldS   float64 // routeros.above_base_hold_s, -1: unchanged
+	minHighS     float64 // routeros.above_base_min_high_s, -1: unchanged
+	recoverFullS float64 // routeros.base_recover_full_after_s, -1: unchanged
+	replMinS     float64 // routeros.reflector_replace_min_interval_s, -1: unchanged
+	mode         string  // "config": the mode of the config
+}
+
+// newReplayVariant returns a variant that changes nothing.
+func newReplayVariant(base *Config) replayVariant {
+	return replayVariant{base: base, thrMs: -1, minLoadPct: -1, recoverS: -1, idleBase: -1,
+		aboveHoldS: -1, minHighS: -1, recoverFullS: -1, replMinS: -1, mode: "config"}
 }
 
 // config returns a copy of cfg with the changes of the variant.
@@ -264,6 +258,18 @@ func (v replayVariant) config(header *Config) (*Config, error) {
 		h := v.aboveHoldS
 		ros.AboveBaseHoldS = &h
 	}
+	if v.minHighS >= 0 {
+		h := v.minHighS
+		ros.AboveBaseMinHighS = &h
+	}
+	if v.recoverFullS >= 0 {
+		f := v.recoverFullS
+		ros.BaseRecoverFullAfterS = &f
+	}
+	if v.replMinS >= 0 {
+		m := v.replMinS
+		ros.ReflectorReplaceMinIntervalS = &m
+	}
 	return &cfg, nil
 }
 
@@ -274,6 +280,9 @@ type replayStats struct {
 	down, up, held   int
 	recover, idle    int
 	aboveHeld        int     // decay episodes above the base rate held by above_base_hold_s
+	minHighHeld      int     // high load episodes held by above_base_min_high_s
+	recoverFull      int     // writes to the base rate by base_recover_full_after_s
+	replaced         int     // replacements of reflectors (recorded: reflector resets)
 	sumDl, sumUl     float64 // kbps × seconds, while the limit is known
 	knownS           float64
 	minDl, maxDl     int
@@ -320,8 +329,9 @@ func (s *replayStats) print(name string) {
 	if s.failed > 0 {
 		writes += fmt.Sprintf("(-%d)", s.failed)
 	}
-	fmt.Printf("  %-36s %7.2f %7s %6.0f %6d %6d %6d %6d %6d %6d %9s %9s %7dM %7dM\n",
-		name, s.hours, writes, wph, s.down, s.up, s.recover, s.idle, s.held, s.aboveHeld, mean(s.sumDl), mean(s.sumUl), s.minDl/1000, s.maxDl/1000)
+	fmt.Printf("  %-40s %6.2f %7s %5.0f %5d %5d %5d %5d %5d %5d %5d %5d %5d %8s %8s %6dM %6dM\n",
+		name, s.hours, writes, wph, s.down, s.up, s.recover, s.recoverFull, s.idle, s.held, s.aboveHeld, s.minHighHeld, s.replaced,
+		mean(s.sumDl), mean(s.sumUl), s.minDl/1000, s.maxDl/1000)
 }
 
 // replayEvent has the fields of all event types.
@@ -411,6 +421,8 @@ func replayROSRecorded(path string) (*replayStats, error) {
 			if ev.DlKbps > 0 {
 				st.observe(int(ev.DlKbps), int(ev.UlKbps))
 			}
+		case recReflectorReset:
+			st.replaced++
 		case recROSWrite:
 			st.writes++
 			if !ev.OK {
@@ -447,6 +459,7 @@ func replayROS(path string, v replayVariant) (*replayStats, error) {
 	st := &replayStats{}
 	var core *Core
 	var linkName string
+	var refl *replayReflectors
 	var first, last int64 = -1, 0
 	logger := NewDiscardLogger()
 	defer logger.Close()
@@ -462,6 +475,7 @@ func replayROS(path string, v replayVariant) (*replayStats, error) {
 			linkName = header.Config.Links[0].Name
 			core = NewCore(&link, lcfg, cfg.RouterOS.MTUDl, cfg.RouterOS.MTUUl, replayActor{}, logger)
 			core.EnableROS(cfg.RouterOS)
+			refl = newReplayReflectors(cfg, lcfg)
 		}
 		if ev.Link != "" && ev.Link != linkName {
 			return nil
@@ -477,6 +491,7 @@ func replayROS(path string, v replayVariant) (*replayStats, error) {
 		beforeDown, beforeUp, beforeHeld := core.ros.downWrites, core.ros.upWrites, core.ros.held
 		beforeRec, beforeIdle := core.ros.recoverWrites, core.ros.idleWrites
 		beforeAbove := core.ros.aboveHeld
+		beforeMinHigh, beforeFull := core.ros.minHighHeld, core.ros.recoverFullWrites
 		switch ev.Type {
 		case recStart:
 			core.Start(ts)
@@ -494,6 +509,7 @@ func replayROS(path string, v replayVariant) (*replayStats, error) {
 				p.ReflectorTime = time.Duration(ev.ReflectorUs) * time.Microsecond
 			}
 			core.HandlePing(p)
+			refl.ping(ev.Reflector, ev.Timeout, ts)
 		case recRate:
 			core.HandleRate(RateStats{DlRateKbps: ev.DlKbps, UlRateKbps: ev.UlKbps, Timestamp: ts})
 		case recReflectorReset:
@@ -522,6 +538,10 @@ func replayROS(path string, v replayVariant) (*replayStats, error) {
 		st.recover += core.ros.recoverWrites - beforeRec
 		st.idle += core.ros.idleWrites - beforeIdle
 		st.aboveHeld += core.ros.aboveHeld - beforeAbove
+		st.minHighHeld += core.ros.minHighHeld - beforeMinHigh
+		st.recoverFull += core.ros.recoverFullWrites - beforeFull
+		refl.check(ts)
+		st.replaced = refl.guard.replaced
 		st.observe(core.ROSApplied())
 		return nil
 	})
@@ -529,4 +549,89 @@ func replayROS(path string, v replayVariant) (*replayStats, error) {
 		st.hours = float64(last-first) / 3.6e9
 	}
 	return st, err
+}
+
+// replayReflectors simulates the replacements of the reflectors
+// (ros_reflector.go) on the pings of a recording. The recording has the
+// pings of the reflectors that were active then: the simulation takes the
+// reflectors with a ping in the last 3 s as the active set, and after a
+// replacement, the spare is the same reflector with a clean window. Thus
+// it shows how often the guard would replace, not which reflectors.
+type replayReflectors struct {
+	guard     *rosReflectorGuard
+	window    int
+	thr       int
+	interval  time.Duration // the health check (reflector_response_deadline_s)
+	spares    bool
+	win       map[string][]bool
+	idx       map[string]int
+	seen      map[string]time.Time
+	nextCheck time.Time
+}
+
+func newReplayReflectors(cfg, lcfg *Config) *replayReflectors {
+	return &replayReflectors{
+		guard:    newROSReflectorGuard(cfg.RouterOS),
+		window:   lcfg.ReflectorMisbehavingDetectionWindow,
+		thr:      lcfg.ReflectorMisbehavingDetectionThr,
+		interval: secondsDur(lcfg.ReflectorResponseDeadlineS),
+		spares:   len(cfg.Links[0].Reflectors) > lcfg.PingerCount,
+		win:      make(map[string][]bool),
+		idx:      make(map[string]int),
+		seen:     make(map[string]time.Time),
+	}
+}
+
+func (r *replayReflectors) ping(refl string, timeout bool, ts time.Time) {
+	w := r.win[refl]
+	if w == nil {
+		w = make([]bool, r.window)
+		r.win[refl] = w
+	}
+	w[r.idx[refl]] = timeout
+	r.idx[refl] = (r.idx[refl] + 1) % r.window
+	r.seen[refl] = ts
+}
+
+func (r *replayReflectors) clear(refl string) {
+	r.win[refl] = make([]bool, r.window)
+	r.idx[refl] = 0
+}
+
+func (r *replayReflectors) check(now time.Time) {
+	if now.Before(r.nextCheck) {
+		return
+	}
+	r.nextCheck = now.Add(r.interval)
+	var active []string
+	for refl, t := range r.seen {
+		if now.Sub(t) <= 3*time.Second {
+			active = append(active, refl)
+		}
+	}
+	if !r.spares || len(active) == 0 {
+		return
+	}
+	sort.Strings(active)
+	missed := make([]int, len(active))
+	for i, refl := range active {
+		for _, m := range r.win[refl] {
+			if m {
+				missed[i]++
+			}
+		}
+	}
+	p := r.guard.plan(missed, r.window, r.thr, now)
+	if len(p.replace) == 0 {
+		return
+	}
+	if r.guard.minInterval > 0 {
+		for _, refl := range active {
+			r.clear(refl)
+		}
+		return
+	}
+	for _, i := range p.replace {
+		r.clear(active[i])
+	}
 }

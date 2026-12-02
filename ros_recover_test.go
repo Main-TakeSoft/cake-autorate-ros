@@ -20,6 +20,7 @@ func lowLoad(c *Core, t0 time.Time, from, to time.Duration, dl, ul float64) {
 // base_recover_interval_s (45 s) up to the base rate, not above.
 func TestROS_RecoverToBase(t *testing.T) {
 	c, act, t0 := newROSTestCore(t)
+	c.ros.recoverFull = 0 // the steps only (ros_recoverfull_test.go)
 	c.ROSSync(true, 80000, 30000, false, t0)
 	lowLoad(c, t0, 500*time.Millisecond, 600*time.Second, 5000, 1000)
 	want := []int{100000, 120000, 140000, 160000, 180000, 200000}
@@ -46,6 +47,7 @@ func TestROS_RecoverToBase(t *testing.T) {
 // The interval 0 turns the recovery off (as before: only at high load).
 func TestROS_RecoverOff(t *testing.T) {
 	c, act, t0 := newROSTestCore(t)
+	c.ros.recoverFull = 0 // the steps only (ros_recoverfull_test.go)
 	c.ros.recoverInterval = 0
 	c.ROSSync(true, 80000, 30000, false, t0)
 	lowLoad(c, t0, 500*time.Millisecond, 300*time.Second, 5000, 1000)
@@ -58,6 +60,7 @@ func TestROS_RecoverOff(t *testing.T) {
 // window with bufferbloat now.
 func TestROS_RecoverBlockedByBufferbloat(t *testing.T) {
 	c, act, t0 := newROSTestCore(t)
+	c.ros.recoverFull = 0 // the steps only (ros_recoverfull_test.go)
 	c.ROSSync(true, 80000, 30000, false, t0)
 	lowLoad(c, t0, 500*time.Millisecond, 40*time.Second, 5000, 1000)
 	// Bufferbloat at the limit: no decrease (R = A), but no recovery.

@@ -65,6 +65,23 @@ routeros:
   # krok w górę (np. 200->220) wracał po 8-20 s (drugi zapis na flash).
   # Bufferbloat ponad base schodzi od razu. Domyślnie = up_interval_s, 0 = wyłączone.
   above_base_hold_s: 45
+  # Pierwszy krok PONAD base (DL i UL) dopiero po tylu s nieprzerwanego wysokiego
+  # obciążenia (każda próbka >= high_load_thr; próbka poniżej zeruje licznik).
+  # Krótki zryw nie podnosi limitu ponad base. Kolejne kroki ponad base - jak
+  # dotąd (up_interval_s). Domyślnie 15, 0 = wyłączone.
+  above_base_min_high_s: 15
+  # Powrót do base od dołu: po tylu s nieprzerwanie niskiego obciążenia
+  # (< high_load_thr) i bez bufferbloat - jeden zapis wprost do base zamiast
+  # kolejnych kroków co base_recover_interval_s. Obciążenie w trakcie zeruje
+  # licznik (kroki idą dalej). Domyślnie 90, 0 = wyłączone.
+  base_recover_full_after_s: 90
+  # Wymiana reflektorów (pingery restartowane przy każdej): gdy co najmniej
+  # połowa aktywnych przekracza próg strat w tym samym oknie - utrata na łączu,
+  # bez wymian. Po wymianie liczniki strat od zera i następna najwcześniej po
+  # tylu s (domyślnie 30, 0 = wył.); najwyżej tyle wymian na minutę (domyślnie
+  # 2, 0 = bez limitu).
+  reflector_replace_min_interval_s: 30
+  reflector_replace_max_per_min: 2
   # W IDLE (brak pingów) ustaw base jednym zapisem, jeśli limit != base.
   idle_restore_base: true
   # false: bez daty/czasu na początku linii logu (RouterOS/VictoriaLogs dodają własny).

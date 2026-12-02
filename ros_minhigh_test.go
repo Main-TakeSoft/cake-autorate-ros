@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: GPL-2.0
+
+package main
+
+import (
+	"bytes"
+	"strings"
+	"testing"
+	"time"
+)
+
+// highLoad sends throughput samples each 500 ms in [from, to) at dl kbps
+// (high load against the limit), the upload at low load.
+func highLoad(c *Core, t0 time.Time, from, to time.Duration, dl float64) {
+	for d := from; d < to; d += 500 * time.Millisecond {
+		c.HandleRate(RateStats{DlRateKbps: dl, UlRateKbps: 1000, Timestamp: t0.Add(d)})
+	}
+}
+
+// newBaseCore: the limit at the base rate 200000/30000, R one step above it
+// (the algorithm wants up), the up interval passed.
+func newBaseCore(t *testing.T) (*Core, *limitActuator, time.Time, *bytes.Buffer) {
+	t.Helper()
+	c, act, t0 := newROSTestCore(t)
+	var buf bytes.Buffer
+	logger, _ := newLogger(false, "", 0, &buf)
+	t.Cleanup(func() { logger.Close() })
+	c.logger = logger
+	c.ROSSync(true, 200000, 30000, false, t0)
+	c.dl.shaperRateKbps = 240000
+	return c, act, t0, &buf
+}
+
+// (a) The first step above the base rate waits above_base_min_high_s (15 s)
+// of high load; the next step waits only up_interval_s.
+func TestROS_MinHigh_FirstStepWaits(t *testing.T) {
+	c, act, t0, buf := newBaseCore(t)
+	highLoad(c, t0, 46*time.Second, 61*time.Second, 190000)
+	if len(act.writes) != 0 {
+		t.Fatalf("writes %v before 15 s high load", act.writes)
+	}
+	if c.ros.minHighHeld != 1 {
+		t.Fatalf("minHighHeld = %d, want 1", c.ros.minHighHeld)
+	}
+	if !strings.Contains(buf.String(), "[dl] up held: high load 0s of above_base_min_high_s 15s") {
+		t.Fatalf("log:\n%s", buf.String())
+	}
+	highLoad(c, t0, 61*time.Second, 62*time.Second, 190000)
+	if len(act.writes) != 1 || act.writes[0] != [2]int{220000, 30000} {
+		t.Fatalf("writes %v, want [[220000 30000]] after 15 s high load", act.writes)
+	}
+	if d := c.ros.lastChange[0].Sub(t0); d != 61*time.Second {
+		t.Fatalf("step at %v, want 61 s", d)
+	}
+	// Above the base rate: the next step after up_interval_s (45 s).
+	c.dl.shaperRateKbps = 260000
+	highLoad(c, t0, 62*time.Second, 107*time.Second, 210000)
+	if len(act.writes) != 2 || act.writes[1] != [2]int{240000, 30000} {
+		t.Fatalf("writes %v, want second [240000 30000]", act.writes)
+	}
+	if d := c.ros.lastChange[0].Sub(t0); d != 106*time.Second {
+		t.Fatalf("second step at %v, want 106 s (up_interval_s)", d)
+	}
+	if c.ros.minHighHeld != 1 {
+		t.Fatalf("minHighHeld = %d, want 1", c.ros.minHighHeld)
+	}
+}
+
+// (b) A sample below high_load_thr starts the time again.
+func TestROS_MinHigh_BreakResets(t *testing.T) {
+	c, act, t0, _ := newBaseCore(t)
+	highLoad(c, t0, 46*time.Second, 55*time.Second, 190000)
+	highLoad(c, t0, 55*time.Second, 55500*time.Millisecond, 50000)
+	highLoad(c, t0, 55500*time.Millisecond, 70*time.Second, 190000)
+	if len(act.writes) != 0 {
+		t.Fatalf("writes %v less than 15 s after the break", act.writes)
+	}
+	if c.ros.minHighHeld != 2 {
+		t.Fatalf("minHighHeld = %d, want 2 (two episodes)", c.ros.minHighHeld)
+	}
+	highLoad(c, t0, 70*time.Second, 71*time.Second, 190000)
+	if len(act.writes) != 1 || act.writes[0] != [2]int{220000, 30000} {
+		t.Fatalf("writes %v, want [[220000 30000]]", act.writes)
+	}
+	if d := c.ros.lastChange[0].Sub(t0); d != 70500*time.Millisecond {
+		t.Fatalf("step at %v, want 70.5 s", d)
+	}
+}
+
+// (c) Below the base rate, the steps up to the base rate do not wait; the
+// upload too.
+func TestROS_MinHigh_BelowBaseNotHeld(t *testing.T) {
+	c, act, t0 := newROSTestCore(t)
+	c.ROSSync(true, 160000, 30000, false, t0)
+	c.dl.shaperRateKbps = 200000
+	highLoad(c, t0, 46*time.Second, 47*time.Second, 150000)
+	if len(act.writes) != 1 || act.writes[0] != [2]int{180000, 30000} {
+		t.Fatalf("writes %v, want [[180000 30000]] at once", act.writes)
+	}
+}
+
+// (d) The upload waits as well.
+func TestROS_MinHigh_Upload(t *testing.T) {
+	c, act, t0, _ := newBaseCore(t)
+	c.dl.shaperRateKbps = 200000
+	c.ul.shaperRateKbps = 40000
+	for d := 46 * time.Second; d < 62*time.Second; d += 500 * time.Millisecond {
+		c.HandleRate(RateStats{DlRateKbps: 5000, UlRateKbps: 29000, Timestamp: t0.Add(d)})
+	}
+	if len(act.writes) != 1 || act.writes[0] != [2]int{200000, 35000} {
+		t.Fatalf("writes %v, want [[200000 35000]]", act.writes)
+	}
+	if d := c.ros.lastChange[1].Sub(t0); d != 61*time.Second {
+		t.Fatalf("step at %v, want 61 s", d)
+	}
+}
+
+// (e) 0: off, the step at once (as before).
+func TestROS_MinHigh_Off(t *testing.T) {
+	c, act, t0, _ := newBaseCore(t)
+	c.ros.minHigh = 0
+	highLoad(c, t0, 46*time.Second, 47*time.Second, 190000)
+	if len(act.writes) != 1 || act.writes[0] != [2]int{220000, 30000} || c.ros.minHighHeld != 0 {
+		t.Fatalf("writes %v minHighHeld %d, want [[220000 30000]] at once", act.writes, c.ros.minHighHeld)
+	}
+}
+
+func TestROSConfig_MinHighRecoverFullReflectors(t *testing.T) {
+	cfg := rosTestConfig()
+	r := cfg.RouterOS
+	if *r.AboveBaseMinHighS != 15 || *r.BaseRecoverFullAfterS != 90 ||
+		*r.ReflectorReplaceMinIntervalS != 30 || *r.ReflectorReplaceMaxPerMin != 2 {
+		t.Fatalf("defaults %v %v %v %v", *r.AboveBaseMinHighS, *r.BaseRecoverFullAfterS,
+			*r.ReflectorReplaceMinIntervalS, *r.ReflectorReplaceMaxPerMin)
+	}
+	// An old recording has no keys: the same defaults.
+	old := RouterOSConfig{UpIntervalS: 30}
+	if old.aboveBaseMinHigh() != 15*time.Second || old.recoverFullAfter() != 90*time.Second ||
+		old.reflectorReplaceMinInterval() != 30*time.Second || old.reflectorReplaceMaxPerMin() != 2 {
+		t.Fatal("old config: wrong defaults")
+	}
+	for _, set := range []func(*RouterOSConfig){
+		func(r *RouterOSConfig) { v := -1.0; r.AboveBaseMinHighS = &v },
+		func(r *RouterOSConfig) { v := -1.0; r.BaseRecoverFullAfterS = &v },
+		func(r *RouterOSConfig) { v := -1.0; r.ReflectorReplaceMinIntervalS = &v },
+		func(r *RouterOSConfig) { v := -1; r.ReflectorReplaceMaxPerMin = &v },
+	} {
+		c := rosTestConfig()
+		set(c.RouterOS)
+		if err := c.RouterOS.validate(c); err == nil {
+			t.Fatal("negative value: no error")
+		}
+	}
+
+	ex, err := LoadConfig("config.ros.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := ex.Warnings(); len(w) != 0 {
+		t.Fatalf("warnings: %v", w)
+	}
+	e := ex.RouterOS
+	if e.AboveBaseMinHighS == nil || *e.AboveBaseMinHighS != 15 || e.BaseRecoverFullAfterS == nil || *e.BaseRecoverFullAfterS != 90 ||
+		e.ReflectorReplaceMinIntervalS == nil || *e.ReflectorReplaceMinIntervalS != 30 || e.ReflectorReplaceMaxPerMin == nil || *e.ReflectorReplaceMaxPerMin != 2 {
+		t.Fatal("the example config does not set the keys")
+	}
+
+	v := newReplayVariant(nil)
+	v.minHighS, v.recoverFullS, v.replMinS = 10, 180, 0
+	got, err := v.config(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := got.RouterOS
+	if *g.AboveBaseMinHighS != 10 || *g.BaseRecoverFullAfterS != 180 || *g.ReflectorReplaceMinIntervalS != 0 || *r.AboveBaseMinHighS != 15 {
+		t.Fatalf("variant %v %v %v, original %v", *g.AboveBaseMinHighS, *g.BaseRecoverFullAfterS, *g.ReflectorReplaceMinIntervalS, *r.AboveBaseMinHighS)
+	}
+}

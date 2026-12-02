@@ -78,6 +78,25 @@ type RouterOSConfig struct {
 	// decay of the rate of the algorithm, rounded down to the step.
 	// Default: up_interval_s. 0: off.
 	AboveBaseHoldS *float64 `yaml:"above_base_hold_s" json:"above_base_hold_s,omitempty"`
+	// AboveBaseMinHighS: the first step above the base rate (from the base
+	// rate or below) only after this many seconds of high load without a
+	// break (each throughput sample at or above high_load_thr). A sample
+	// below high_load_thr starts the time again. The next steps above the
+	// base rate wait only up_interval_s. Default: 15. 0: off.
+	AboveBaseMinHighS *float64 `yaml:"above_base_min_high_s" json:"above_base_min_high_s,omitempty"`
+	// BaseRecoverFullAfterS: below the base rate, after this many seconds
+	// of low load (below high_load_thr) without a break and without
+	// bufferbloat, one write straight to the base rate instead of the steps
+	// of base_recover_interval_s. High load in this time starts it again;
+	// the steps go on meanwhile. Default: 90. 0: off.
+	BaseRecoverFullAfterS *float64 `yaml:"base_recover_full_after_s" json:"base_recover_full_after_s,omitempty"`
+	// ReflectorReplaceMinIntervalS: after a replacement of a reflector, the
+	// loss counts of the active reflectors start again and the next
+	// replacement waits at least this many seconds. Default: 30. 0: off.
+	ReflectorReplaceMinIntervalS *float64 `yaml:"reflector_replace_min_interval_s" json:"reflector_replace_min_interval_s,omitempty"`
+	// ReflectorReplaceMaxPerMin: at most this many replacements of
+	// reflectors in 60 s. Default: 2. 0: no limit.
+	ReflectorReplaceMaxPerMin *int `yaml:"reflector_replace_max_per_min" json:"reflector_replace_max_per_min,omitempty"`
 	// IdleRestoreBase: in IDLE (no pings, the state before the sleep is
 	// old), set the base rates with one write. Default: true.
 	IdleRestoreBase *bool `yaml:"idle_restore_base" json:"idle_restore_base,omitempty"`
@@ -150,6 +169,22 @@ func (r *RouterOSConfig) applyDefaults() {
 		v := r.UpIntervalS
 		r.AboveBaseHoldS = &v
 	}
+	if r.AboveBaseMinHighS == nil {
+		v := defaultAboveBaseMinHighS
+		r.AboveBaseMinHighS = &v
+	}
+	if r.BaseRecoverFullAfterS == nil {
+		v := defaultBaseRecoverFullAfterS
+		r.BaseRecoverFullAfterS = &v
+	}
+	if r.ReflectorReplaceMinIntervalS == nil {
+		v := defaultReflectorReplaceMinIntervalS
+		r.ReflectorReplaceMinIntervalS = &v
+	}
+	if r.ReflectorReplaceMaxPerMin == nil {
+		v := defaultReflectorReplaceMaxPerMin
+		r.ReflectorReplaceMaxPerMin = &v
+	}
 	if r.IdleRestoreBase == nil {
 		v := true
 		r.IdleRestoreBase = &v
@@ -193,6 +228,15 @@ func (r *RouterOSConfig) validate(c *Config) error {
 	}
 	if r.aboveBaseHold() < 0 {
 		return fmt.Errorf("routeros: above_base_hold_s must not be negative (0: off)")
+	}
+	if r.aboveBaseMinHigh() < 0 {
+		return fmt.Errorf("routeros: above_base_min_high_s must not be negative (0: off)")
+	}
+	if r.recoverFullAfter() < 0 {
+		return fmt.Errorf("routeros: base_recover_full_after_s must not be negative (0: off)")
+	}
+	if r.reflectorReplaceMinInterval() < 0 || r.reflectorReplaceMaxPerMin() < 0 {
+		return fmt.Errorf("routeros: reflector_replace_min_interval_s and reflector_replace_max_per_min must not be negative (0: off)")
 	}
 	if r.DownHysteresisKbps < 0 {
 		return fmt.Errorf("routeros: down_hysteresis_kbps must not be negative")
@@ -269,6 +313,48 @@ func (r *RouterOSConfig) aboveBaseHold() time.Duration {
 		return secondsDur(r.UpIntervalS)
 	}
 	return secondsDur(*r.AboveBaseHoldS)
+}
+
+// Defaults of the keys that an old recording does not have.
+const (
+	defaultAboveBaseMinHighS            = 15.0
+	defaultBaseRecoverFullAfterS        = 90.0
+	defaultReflectorReplaceMinIntervalS = 30.0
+	defaultReflectorReplaceMaxPerMin    = 2
+)
+
+// aboveBaseMinHigh is above_base_min_high_s (default 15; 0: off).
+func (r *RouterOSConfig) aboveBaseMinHigh() time.Duration {
+	if r.AboveBaseMinHighS == nil {
+		return secondsDur(defaultAboveBaseMinHighS)
+	}
+	return secondsDur(*r.AboveBaseMinHighS)
+}
+
+// recoverFullAfter is base_recover_full_after_s (default 90; 0: off).
+func (r *RouterOSConfig) recoverFullAfter() time.Duration {
+	if r.BaseRecoverFullAfterS == nil {
+		return secondsDur(defaultBaseRecoverFullAfterS)
+	}
+	return secondsDur(*r.BaseRecoverFullAfterS)
+}
+
+// reflectorReplaceMinInterval is reflector_replace_min_interval_s (default
+// 30; 0: off).
+func (r *RouterOSConfig) reflectorReplaceMinInterval() time.Duration {
+	if r.ReflectorReplaceMinIntervalS == nil {
+		return secondsDur(defaultReflectorReplaceMinIntervalS)
+	}
+	return secondsDur(*r.ReflectorReplaceMinIntervalS)
+}
+
+// reflectorReplaceMaxPerMin is reflector_replace_max_per_min (default 2; 0:
+// no limit).
+func (r *RouterOSConfig) reflectorReplaceMaxPerMin() int {
+	if r.ReflectorReplaceMaxPerMin == nil {
+		return defaultReflectorReplaceMaxPerMin
+	}
+	return *r.ReflectorReplaceMaxPerMin
 }
 
 // idleRestoreBase is idle_restore_base (default: true).

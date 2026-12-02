@@ -183,8 +183,8 @@ func (c *LinkController) loop(ctx context.Context, healthC, statusC <-chan time.
 			c.checkModeTime(time.Now())
 
 		case <-healthC:
-			if promoted := c.pingerMgr.ReplaceUnhealthy(); len(promoted) > 0 {
-				now := time.Now()
+			now := time.Now()
+			if promoted := c.replaceUnhealthy(now); len(promoted) > 0 { // ROS: ros_reflector.go
 				for _, r := range promoted {
 					c.core.ResetReflector(r, now)
 				}

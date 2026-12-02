@@ -32,6 +32,7 @@ func decayLow(c *Core, t0 time.Time, from, to time.Duration) {
 func newAboveBaseCore(t *testing.T) (*Core, *limitActuator, time.Time) {
 	t.Helper()
 	c, act, t0 := newROSTestCore(t)
+	c.ros.minHigh = 0 // the step at once (ros_minhigh_test.go)
 	c.ROSSync(true, 200000, 30000, false, t0)
 	c.dl.shaperRateKbps = 240000
 	c.HandleRate(RateStats{DlRateKbps: 190000, UlRateKbps: 1000, Timestamp: t0.Add(46 * time.Second)})

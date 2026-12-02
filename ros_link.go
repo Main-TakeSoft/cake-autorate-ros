@@ -44,6 +44,7 @@ type rosLink struct {
 	// Only the goroutine of the controller uses these.
 	queueID     string
 	lastWriteAt time.Time
+	reflGuard   *rosReflectorGuard
 
 	// Only the goroutine of run uses these.
 	started   bool
@@ -55,12 +56,13 @@ type rosLink struct {
 
 func newROSLink(cfg *RouterOSConfig, name string, logger *Logger) *rosLink {
 	return &rosLink{
-		cfg:      cfg,
-		name:     name,
-		logger:   logger,
-		readAPI:  newROSConn(cfg, "read", logger),
-		writeAPI: newROSConn(cfg, "write", logger),
-		events:   make(chan rosEvent, 10),
+		cfg:       cfg,
+		name:      name,
+		logger:    logger,
+		readAPI:   newROSConn(cfg, "read", logger),
+		writeAPI:  newROSConn(cfg, "write", logger),
+		events:    make(chan rosEvent, 10),
+		reflGuard: newROSReflectorGuard(cfg),
 	}
 }
 
