@@ -84,6 +84,11 @@ type RouterOSConfig struct {
 	// below high_load_thr starts the time again. The next steps above the
 	// base rate wait only up_interval_s. Default: 15. 0: off.
 	AboveBaseMinHighS *float64 `yaml:"above_base_min_high_s" json:"above_base_min_high_s,omitempty"`
+	// AboveBaseMinHighGapS: low load shorter than this (since the last
+	// sample with high load) does not break the high load of
+	// above_base_min_high_s. On LTE the samples jump around high_load_thr.
+	// Default: 2. 0: each low sample is a break.
+	AboveBaseMinHighGapS *float64 `yaml:"above_base_min_high_gap_s" json:"above_base_min_high_gap_s,omitempty"`
 	// BaseRecoverFullAfterS: below the base rate, after this many seconds
 	// of low load (below high_load_thr) without a break and without
 	// bufferbloat, one write straight to the base rate instead of the steps
@@ -173,6 +178,10 @@ func (r *RouterOSConfig) applyDefaults() {
 		v := defaultAboveBaseMinHighS
 		r.AboveBaseMinHighS = &v
 	}
+	if r.AboveBaseMinHighGapS == nil {
+		v := defaultAboveBaseMinHighGapS
+		r.AboveBaseMinHighGapS = &v
+	}
 	if r.BaseRecoverFullAfterS == nil {
 		v := defaultBaseRecoverFullAfterS
 		r.BaseRecoverFullAfterS = &v
@@ -231,6 +240,9 @@ func (r *RouterOSConfig) validate(c *Config) error {
 	}
 	if r.aboveBaseMinHigh() < 0 {
 		return fmt.Errorf("routeros: above_base_min_high_s must not be negative (0: off)")
+	}
+	if r.aboveBaseMinHighGap() < 0 {
+		return fmt.Errorf("routeros: above_base_min_high_gap_s must not be negative")
 	}
 	if r.recoverFullAfter() < 0 {
 		return fmt.Errorf("routeros: base_recover_full_after_s must not be negative (0: off)")
@@ -318,6 +330,7 @@ func (r *RouterOSConfig) aboveBaseHold() time.Duration {
 // Defaults of the keys that an old recording does not have.
 const (
 	defaultAboveBaseMinHighS            = 15.0
+	defaultAboveBaseMinHighGapS         = 2.0
 	defaultBaseRecoverFullAfterS        = 90.0
 	defaultReflectorReplaceMinIntervalS = 30.0
 	defaultReflectorReplaceMaxPerMin    = 2
@@ -329,6 +342,14 @@ func (r *RouterOSConfig) aboveBaseMinHigh() time.Duration {
 		return secondsDur(defaultAboveBaseMinHighS)
 	}
 	return secondsDur(*r.AboveBaseMinHighS)
+}
+
+// aboveBaseMinHighGap is above_base_min_high_gap_s (default 2).
+func (r *RouterOSConfig) aboveBaseMinHighGap() time.Duration {
+	if r.AboveBaseMinHighGapS == nil {
+		return secondsDur(defaultAboveBaseMinHighGapS)
+	}
+	return secondsDur(*r.AboveBaseMinHighGapS)
 }
 
 // recoverFullAfter is base_recover_full_after_s (default 90; 0: off).
@@ -420,6 +441,11 @@ func printROSDefaults() {
 	fmt.Printf("#   down_load_window_s: %g\n", r.DownLoadWindowS)
 	fmt.Printf("#   base_recover_interval_s: %g  # default up_interval_s; 0: off\n", *r.BaseRecoverIntervalS)
 	fmt.Printf("#   above_base_hold_s: %g  # decay above base: 1 step after this low load; default up_interval_s; 0: off\n", *r.AboveBaseHoldS)
+	fmt.Printf("#   above_base_min_high_s: %g  # first step above base after this high load; 0: off\n", *r.AboveBaseMinHighS)
+	fmt.Printf("#   above_base_min_high_gap_s: %g  # low load shorter than this is no break of the high load\n", *r.AboveBaseMinHighGapS)
+	fmt.Printf("#   base_recover_full_after_s: %g  # below base: one write to base after this low load; 0: off\n", *r.BaseRecoverFullAfterS)
+	fmt.Printf("#   reflector_replace_min_interval_s: %g  # 0: off\n", *r.ReflectorReplaceMinIntervalS)
+	fmt.Printf("#   reflector_replace_max_per_min: %d  # 0: no limit\n", *r.ReflectorReplaceMaxPerMin)
 	fmt.Printf("#   idle_restore_base: %t\n", *r.IdleRestoreBase)
 	fmt.Printf("#   log_timestamps: %t\n", *r.LogTimestamps)
 	fmt.Printf("#   gate_interface: %s\n", r.GateInterface)

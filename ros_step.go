@@ -42,7 +42,9 @@ import (
 //     step. A decrease on bufferbloat is not held.
 //   - First step above the base rate (above_base_min_high_s): from the base
 //     rate (or below) to above it only after this high load without a
-//     break. A short burst does not lift the limit above the base rate (and
+//     break. A break is low load longer than above_base_min_high_gap_s: on
+//     LTE the samples (each 500 ms) jump around high_load_thr, and one low
+//     sample must not start the time again. A short burst does not lift the limit above the base rate (and
 //     with above_base_hold_s, it stayed there for a long time). The next
 //     steps above the base rate wait only up_interval_s.
 //   - Full recovery (base_recover_full_after_s): below the base rate, after
@@ -93,11 +95,13 @@ type rosState struct {
 	// highLoadAt is the time of the last throughput sample with high load
 	// of each direction (for above_base_hold_s).
 	highLoadAt [2]time.Time
-	// highSince/lowSince are the starts of the high load (at or above
-	// high_load_thr) and the low load without a break of each direction
-	// (zero: not now).
-	highSince [2]time.Time
-	lowSince  [2]time.Time
+	// high is the high load (at or above high_load_thr) of each direction
+	// without a break longer than minHighGap.
+	high       [2]rosHighStreak
+	minHighGap time.Duration
+	// lowSince is the start of the low load without a break of each
+	// direction (zero: not now).
+	lowSince [2]time.Time
 	// upHeld: the first step above the base rate is held now (one log line
 	// and one count for each episode of high load).
 	upHeld [2]bool
@@ -176,15 +180,14 @@ func (c *Core) rosAfterRate(stats RateStats) {
 	}
 	for _, dir := range Directions() {
 		i := dirIdx(dir)
-		if c.getDirState(dir).loadPercent >= c.cfg.HighLoadThr {
+		high := c.getDirState(dir).loadPercent >= c.cfg.HighLoadThr
+		if _, ended := s.high[i].update(stats.Timestamp, high, s.minHighGap); ended {
+			s.upHeld[i] = false
+		}
+		if high {
 			s.highLoadAt[i] = stats.Timestamp
-			if s.highSince[i].IsZero() {
-				s.highSince[i] = stats.Timestamp
-			}
 			s.lowSince[i] = time.Time{}
 		} else {
-			s.highSince[i] = time.Time{}
-			s.upHeld[i] = false
 			if s.lowSince[i].IsZero() {
 				s.lowSince[i] = stats.Timestamp
 			}
@@ -319,6 +322,7 @@ func (c *Core) EnableROS(r *RouterOSConfig) {
 		recoverInterval:   r.recoverInterval(),
 		aboveHold:         r.aboveBaseHold(),
 		minHigh:           r.aboveBaseMinHigh(),
+		minHighGap:        r.aboveBaseMinHighGap(),
 		recoverFull:       r.recoverFullAfter(),
 		idleRestoreBase:   r.idleRestoreBase(),
 	}
@@ -497,11 +501,7 @@ func (c *Core) rosFlush(now time.Time) {
 				if s.minHigh > 0 && a <= dc.BaseRateKbps && upQ > dc.BaseRateKbps {
 					// The first step above the base rate: only after
 					// above_base_min_high_s of high load without a break.
-					var high time.Duration
-					if !s.highSince[i].IsZero() {
-						high = now.Sub(s.highSince[i])
-					}
-					if high < s.minHigh {
+					if high := s.high[i].length(now); high < s.minHigh {
 						if !s.upHeld[i] {
 							s.upHeld[i] = true
 							s.minHighHeld++
@@ -612,4 +612,37 @@ func (s *rosState) canRecoverFull(c *Core, ds *dirState, i int, now time.Time) b
 		!s.lowSince[i].IsZero() && now.Sub(s.lowSince[i]) >= s.recoverFull &&
 		now.Sub(s.lastBB[i]) >= s.recoverFull &&
 		ds.delayWindowCount < c.cfg.BufferbloatDetectionThr
+}
+
+// rosHighStreak is a time of high load. Low load ends it only after the
+// gap (since the last sample with high load); a shorter dip is a part of
+// it. Gap 0: the first low sample ends it.
+type rosHighStreak struct {
+	since, last time.Time // zero since: no streak now
+}
+
+// update adds a throughput sample. It returns the length (from the first to
+// the last sample with high load) of a streak that the sample ended.
+func (h *rosHighStreak) update(ts time.Time, high bool, gap time.Duration) (time.Duration, bool) {
+	if high {
+		if h.since.IsZero() {
+			h.since = ts
+		}
+		h.last = ts
+		return 0, false
+	}
+	if h.since.IsZero() || ts.Sub(h.last) <= gap {
+		return 0, false
+	}
+	d := h.last.Sub(h.since)
+	h.since = time.Time{}
+	return d, true
+}
+
+// length is the time from the start of the streak to now (0: no streak).
+func (h *rosHighStreak) length(now time.Time) time.Duration {
+	if h.since.IsZero() {
+		return 0
+	}
+	return now.Sub(h.since)
 }

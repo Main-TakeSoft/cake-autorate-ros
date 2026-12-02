@@ -41,10 +41,11 @@ func runReplay(args []string) int {
 	idleBases := fs.String("idlebase", "", "comma-separated routeros.idle_restore_base variants (0 or 1), e.g. 0,1")
 	aboveHolds := fs.String("abovehold", "", "comma-separated routeros.above_base_hold_s variants (0: off), e.g. 0,45,90")
 	minHighs := fs.String("minhigh", "", "comma-separated routeros.above_base_min_high_s variants (0: off), e.g. 0,10,15,20")
+	minHighGaps := fs.String("minhighgap", "", "comma-separated routeros.above_base_min_high_gap_s variants, e.g. 0,2,5")
 	recoverFulls := fs.String("recoverfull", "", "comma-separated routeros.base_recover_full_after_s variants (0: off), e.g. 0,60,90,180")
 	replMins := fs.String("replmin", "", "comma-separated routeros.reflector_replace_min_interval_s variants (0: off), e.g. 0,30")
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "usage: %s replay [-modes M1,M2] [-config FILE]... [-thr T1,T2] [-minload P1,P2] [-recover S1,S2] [-idlebase 0,1] [-abovehold S1,S2] [-minhigh S1,S2] [-recoverfull S1,S2] [-replmin S1,S2] RECORDING.jsonl[.gz]...\n", os.Args[0])
+		fmt.Fprintf(fs.Output(), "usage: %s replay [-modes M1,M2] [-config FILE]... [-thr T1,T2] [-minload P1,P2] [-recover S1,S2] [-idlebase 0,1] [-abovehold S1,S2] [-minhigh S1,S2] [-minhighgap S1,S2] [-recoverfull S1,S2] [-replmin S1,S2] RECORDING.jsonl[.gz]...\n", os.Args[0])
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -79,6 +80,7 @@ func runReplay(args []string) int {
 		{"idlebase", "idle", idleBases, func(v *replayVariant, x float64) { v.idleBase = x }, func(x float64) bool { return x == 0 || x == 1 }},
 		{"abovehold", "ah", aboveHolds, func(v *replayVariant, x float64) { v.aboveHoldS = x }, nil},
 		{"minhigh", "mh", minHighs, func(v *replayVariant, x float64) { v.minHighS = x }, nil},
+		{"minhighgap", "mg", minHighGaps, func(v *replayVariant, x float64) { v.minHighGapS = x }, nil},
 		{"recoverfull", "rf", recoverFulls, func(v *replayVariant, x float64) { v.recoverFullS = x }, nil},
 		{"replmin", "rm", replMins, func(v *replayVariant, x float64) { v.replMinS = x }, nil},
 	}
@@ -163,6 +165,7 @@ func runReplay(args []string) int {
 				break
 			}
 			res.print(v.label)
+			res.printEpisodes()
 		}
 	}
 	return code
@@ -207,6 +210,7 @@ type replayVariant struct {
 	idleBase     float64 // routeros.idle_restore_base (0, 1), -1: unchanged
 	aboveHoldS   float64 // routeros.above_base_hold_s, -1: unchanged
 	minHighS     float64 // routeros.above_base_min_high_s, -1: unchanged
+	minHighGapS  float64 // routeros.above_base_min_high_gap_s, -1: unchanged
 	recoverFullS float64 // routeros.base_recover_full_after_s, -1: unchanged
 	replMinS     float64 // routeros.reflector_replace_min_interval_s, -1: unchanged
 	mode         string  // "config": the mode of the config
@@ -215,7 +219,7 @@ type replayVariant struct {
 // newReplayVariant returns a variant that changes nothing.
 func newReplayVariant(base *Config) replayVariant {
 	return replayVariant{base: base, thrMs: -1, minLoadPct: -1, recoverS: -1, idleBase: -1,
-		aboveHoldS: -1, minHighS: -1, recoverFullS: -1, replMinS: -1, mode: "config"}
+		aboveHoldS: -1, minHighS: -1, minHighGapS: -1, recoverFullS: -1, replMinS: -1, mode: "config"}
 }
 
 // config returns a copy of cfg with the changes of the variant.
@@ -262,6 +266,10 @@ func (v replayVariant) config(header *Config) (*Config, error) {
 		h := v.minHighS
 		ros.AboveBaseMinHighS = &h
 	}
+	if v.minHighGapS >= 0 {
+		g := v.minHighGapS
+		ros.AboveBaseMinHighGapS = &g
+	}
 	if v.recoverFullS >= 0 {
 		f := v.recoverFullS
 		ros.BaseRecoverFullAfterS = &f
@@ -275,14 +283,19 @@ func (v replayVariant) config(header *Config) (*Config, error) {
 
 // replayStats are the results of a replay.
 type replayStats struct {
-	hours            float64
-	writes, failed   int
-	down, up, held   int
-	recover, idle    int
-	aboveHeld        int     // decay episodes above the base rate held by above_base_hold_s
-	minHighHeld      int     // high load episodes held by above_base_min_high_s
-	recoverFull      int     // writes to the base rate by base_recover_full_after_s
-	replaced         int     // replacements of reflectors (recorded: reflector resets)
+	hours          float64
+	writes, failed int
+	down, up, held int
+	recover, idle  int
+	aboveHeld      int // decay episodes above the base rate held by above_base_hold_s
+	minHighHeld    int // high load episodes held by above_base_min_high_s
+	recoverFull    int // writes to the base rate by base_recover_full_after_s
+	replaced       int // replacements of reflectors (recorded: reflector resets)
+	// episodes are the lengths of the high load of each direction (DL,
+	// UL): with above_base_min_high_gap_s (gap) and with each low sample
+	// as a break (strict).
+	episodes         [2]replayEpisodes
+	episodeGap       time.Duration
 	sumDl, sumUl     float64 // kbps × seconds, while the limit is known
 	knownS           float64
 	minDl, maxDl     int
@@ -512,6 +525,10 @@ func replayROS(path string, v replayVariant) (*replayStats, error) {
 			refl.ping(ev.Reflector, ev.Timeout, ts)
 		case recRate:
 			core.HandleRate(RateStats{DlRateKbps: ev.DlKbps, UlRateKbps: ev.UlKbps, Timestamp: ts})
+			for _, dir := range Directions() {
+				st.episodes[dirIdx(dir)].add(ts, core.getDirState(dir).loadPercent >= core.cfg.HighLoadThr, core.ros.minHighGap)
+			}
+			st.episodeGap = core.ros.minHighGap
 		case recReflectorReset:
 			core.ResetReflector(ev.Reflector, ts)
 		case recPause:
@@ -548,7 +565,75 @@ func replayROS(path string, v replayVariant) (*replayStats, error) {
 	if first >= 0 {
 		st.hours = float64(last-first) / 3.6e9
 	}
+	for i := range st.episodes {
+		st.episodes[i].finish()
+	}
 	return st, err
+}
+
+// replayEpisodeBuckets are the upper bounds of the buckets of the episode
+// lengths (the last bucket has no bound).
+var replayEpisodeBuckets = []time.Duration{5 * time.Second, 10 * time.Second, 15 * time.Second, 30 * time.Second}
+
+// replayEpisodes counts the episodes of high load by length, for
+// above_base_min_high_s.
+type replayEpisodes struct {
+	gap, strict       rosHighStreak
+	gapN, strictN     [5]int
+	gapMax, strictMax time.Duration
+}
+
+func bucketOf(d time.Duration) int {
+	for i, b := range replayEpisodeBuckets {
+		if d < b {
+			return i
+		}
+	}
+	return len(replayEpisodeBuckets)
+}
+
+func (e *replayEpisodes) add(ts time.Time, high bool, gap time.Duration) {
+	if d, ended := e.gap.update(ts, high, gap); ended {
+		e.gapN[bucketOf(d)]++
+		e.gapMax = max(e.gapMax, d)
+	}
+	if d, ended := e.strict.update(ts, high, 0); ended {
+		e.strictN[bucketOf(d)]++
+		e.strictMax = max(e.strictMax, d)
+	}
+}
+
+// finish counts the episodes that last until the end of the recording.
+func (e *replayEpisodes) finish() {
+	for _, x := range []struct {
+		h   *rosHighStreak
+		n   *[5]int
+		max *time.Duration
+	}{{&e.gap, &e.gapN, &e.gapMax}, {&e.strict, &e.strictN, &e.strictMax}} {
+		if !x.h.since.IsZero() {
+			d := x.h.last.Sub(x.h.since)
+			x.n[bucketOf(d)]++
+			*x.max = max(*x.max, d)
+			x.h.since = time.Time{}
+		}
+	}
+}
+
+// printEpisodes prints the episodes of high load (against the limit of the
+// variant) by length.
+func (s *replayStats) printEpisodes() {
+	f := func(n [5]int, mx time.Duration) string {
+		total := 0
+		for _, v := range n {
+			total += v
+		}
+		return fmt.Sprintf("%4d [<5s %d, 5-10s %d, 10-15s %d, 15-30s %d, >30s %d] max %.0fs",
+			total, n[0], n[1], n[2], n[3], n[4], mx.Seconds())
+	}
+	for i, name := range []string{"dl", "ul"} {
+		e := &s.episodes[i]
+		fmt.Printf("      high load %s: gap %gs %s; strict %s\n", name, s.episodeGap.Seconds(), f(e.gapN, e.gapMax), f(e.strictN, e.strictMax))
+	}
 }
 
 // replayReflectors simulates the replacements of the reflectors

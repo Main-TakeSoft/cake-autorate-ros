@@ -66,9 +66,11 @@ func TestROS_MinHigh_FirstStepWaits(t *testing.T) {
 	}
 }
 
-// (b) A sample below high_load_thr starts the time again.
+// (b) With above_base_min_high_gap_s 0, a sample below high_load_thr
+// starts the time again.
 func TestROS_MinHigh_BreakResets(t *testing.T) {
 	c, act, t0, _ := newBaseCore(t)
+	c.ros.minHighGap = 0
 	highLoad(c, t0, 46*time.Second, 55*time.Second, 190000)
 	highLoad(c, t0, 55*time.Second, 55500*time.Millisecond, 50000)
 	highLoad(c, t0, 55500*time.Millisecond, 70*time.Second, 190000)
@@ -174,5 +176,92 @@ func TestROSConfig_MinHighRecoverFullReflectors(t *testing.T) {
 	g := got.RouterOS
 	if *g.AboveBaseMinHighS != 10 || *g.BaseRecoverFullAfterS != 180 || *g.ReflectorReplaceMinIntervalS != 0 || *r.AboveBaseMinHighS != 15 {
 		t.Fatalf("variant %v %v %v, original %v", *g.AboveBaseMinHighS, *g.BaseRecoverFullAfterS, *g.ReflectorReplaceMinIntervalS, *r.AboveBaseMinHighS)
+	}
+}
+
+// 20 s of high load: the first step above the base rate after 5, 10, 15 s
+// (above_base_min_high_s), also when single low samples interrupt it
+// (shorter than above_base_min_high_gap_s 2 s: no break). A low load of 3 s
+// is a break.
+func TestROS_MinHigh_Durations(t *testing.T) {
+	for _, minHigh := range []time.Duration{5 * time.Second, 10 * time.Second, 15 * time.Second} {
+		for _, dips := range []bool{false, true} {
+			c, act, t0, _ := newBaseCore(t)
+			c.ros.minHigh = minHigh
+			start := 46 * time.Second
+			for d := start; d < start+20*time.Second && len(act.writes) == 0; d += 500 * time.Millisecond {
+				dl := 190000.0 // 95 % of 200000
+				if dips && (d-start)%(3*time.Second) == 2500*time.Millisecond {
+					dl = 50000 // one low sample each 3 s
+				}
+				c.HandleRate(RateStats{DlRateKbps: dl, UlRateKbps: 1000, Timestamp: t0.Add(d)})
+			}
+			if len(act.writes) != 1 || act.writes[0] != [2]int{220000, 30000} {
+				t.Fatalf("minhigh %v dips %v: writes %v, want [[220000 30000]]", minHigh, dips, act.writes)
+			}
+			// The low samples (at 2.5, 5.5, 8.5, 11.5, 14.5 s) are never
+			// at 5, 10, 15 s: the step exactly at minHigh.
+			if got := c.ros.lastChange[0].Sub(t0) - start; got != minHigh {
+				t.Fatalf("minhigh %v dips %v: step after %v, want %v", minHigh, dips, got, minHigh)
+			}
+			if c.ros.minHighHeld != 1 {
+				t.Fatalf("minhigh %v dips %v: minHighHeld %d, want 1 (one episode)", minHigh, dips, c.ros.minHighHeld)
+			}
+		}
+	}
+
+	// Low load longer than the gap: a break.
+	c, act, t0, _ := newBaseCore(t)
+	highLoad(c, t0, 46*time.Second, 55*time.Second, 190000)
+	highLoad(c, t0, 55*time.Second, 58*time.Second, 50000)
+	highLoad(c, t0, 58*time.Second, 72*time.Second, 190000)
+	if len(act.writes) != 0 {
+		t.Fatalf("writes %v less than 15 s after a break of 3 s", act.writes)
+	}
+	highLoad(c, t0, 72*time.Second, 74*time.Second, 190000)
+	if d := c.ros.lastChange[0].Sub(t0); len(act.writes) != 1 || d != 73*time.Second {
+		t.Fatalf("writes %v at %v, want one at 73 s", act.writes, d)
+	}
+}
+
+func TestROSHighStreak(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	at := func(ms int) time.Time { return t0.Add(time.Duration(ms) * time.Millisecond) }
+	var h rosHighStreak
+	gap := 2 * time.Second
+	for _, c := range []struct {
+		ms    int
+		high  bool
+		ended bool
+		d     time.Duration
+	}{
+		{0, true, false, 0}, {500, false, false, 0}, {1000, true, false, 0},
+		{2500, false, false, 0}, {3000, false, false, 0}, // 2 s after the last high: still on
+		{3500, false, true, time.Second}, {4000, false, false, 0}, {4500, true, false, 0},
+	} {
+		d, ended := h.update(at(c.ms), c.high, gap)
+		if ended != c.ended || d != c.d {
+			t.Fatalf("at %d ms: %v %v, want %v %v", c.ms, d, ended, c.ended, c.d)
+		}
+	}
+	if l := h.length(at(6000)); l != 1500*time.Millisecond {
+		t.Fatalf("length %v, want 1.5 s", l)
+	}
+}
+
+func TestReplayEpisodes(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	var e replayEpisodes
+	// 12 s of high load with a low sample at 6 s, low load, 3 s high load.
+	for ms := 0; ms < 30000; ms += 500 {
+		high := (ms < 12000 && ms != 6000) || (ms >= 20000 && ms < 23000)
+		e.add(t0.Add(time.Duration(ms)*time.Millisecond), high, 2*time.Second)
+	}
+	e.finish()
+	if e.gapN != [5]int{1, 0, 1, 0, 0} || e.gapMax != 11500*time.Millisecond {
+		t.Fatalf("gap %v max %v, want [1 0 1 0 0] 11.5 s", e.gapN, e.gapMax)
+	}
+	if e.strictN != [5]int{1, 2, 0, 0, 0} {
+		t.Fatalf("strict %v, want [1 2 0 0 0]", e.strictN)
 	}
 }

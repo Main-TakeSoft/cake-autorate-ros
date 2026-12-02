@@ -66,10 +66,13 @@ routeros:
   # Bufferbloat ponad base schodzi od razu. Domyślnie = up_interval_s, 0 = wyłączone.
   above_base_hold_s: 45
   # Pierwszy krok PONAD base (DL i UL) dopiero po tylu s nieprzerwanego wysokiego
-  # obciążenia (każda próbka >= high_load_thr; próbka poniżej zeruje licznik).
-  # Krótki zryw nie podnosi limitu ponad base. Kolejne kroki ponad base - jak
-  # dotąd (up_interval_s). Domyślnie 15, 0 = wyłączone.
+  # obciążenia (>= high_load_thr). Krótki zryw nie podnosi limitu ponad base.
+  # Kolejne kroki ponad base - jak dotąd (up_interval_s). Domyślnie 15, 0 = wył.
   above_base_min_high_s: 15
+  # Przerwa: niskie obciążenie krótsze niż tyle s (od ostatniej wysokiej próbki)
+  # nie zeruje licznika - na LTE próbki co 500 ms skaczą wokół progu.
+  # Domyślnie 2; 0 = każda niska próbka zeruje. Długości epizodów: replay.
+  above_base_min_high_gap_s: 2
   # Powrót do base od dołu: po tylu s nieprzerwanie niskiego obciążenia
   # (< high_load_thr) i bez bufferbloat - jeden zapis wprost do base zamiast
   # kolejnych kroków co base_recover_interval_s. Obciążenie w trakcie zeruje
