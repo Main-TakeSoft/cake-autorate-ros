@@ -33,6 +33,7 @@ func TestNewLogger_WithFile(t *testing.T) {
 
 	l.Infof("hello %s", "world")
 
+	l.Flush()
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -55,6 +56,7 @@ func TestLogger_DebugSuppressed(t *testing.T) {
 
 	l.Debugf("should not appear")
 
+	l.Flush()
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -74,6 +76,7 @@ func TestLogger_DebugEnabled(t *testing.T) {
 
 	l.Debugf("visible debug %d", 42)
 
+	l.Flush()
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -96,6 +99,7 @@ func TestLogger_Errorf(t *testing.T) {
 
 	l.Errorf("something went %s", "wrong")
 
+	l.Flush()
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -122,6 +126,7 @@ func TestLogger_Rotation(t *testing.T) {
 		l.Infof("log line number %d with some padding to fill up space quickly", i)
 	}
 
+	l.Flush()
 	info, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
@@ -157,6 +162,7 @@ func TestLogger_NoRotationWhenDisabled(t *testing.T) {
 		l.Infof("log line number %d with some padding to fill up space quickly", i)
 	}
 
+	l.Flush()
 	info, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)

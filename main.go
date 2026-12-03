@@ -117,6 +117,7 @@ func main() {
 		recorder, err = NewRecorder(*recordPath, int64(*recordMaxMB)*1024*1024, cfg, logger)
 		if err != nil {
 			logger.Errorf("%v", err)
+			logger.Close()
 			os.Exit(1)
 		}
 		logger.Infof("recording events to %s", *recordPath)

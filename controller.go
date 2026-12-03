@@ -71,6 +71,9 @@ type LinkController struct {
 
 	// ros is the RouterOS side, or nil (ROS: ros_link.go).
 	ros *rosLink
+
+	// lag follows the lag of the events in the loop (looplag.go).
+	lag lagWatch
 }
 
 // NewLinkController creates a new LinkController for a single WAN link.
@@ -118,6 +121,9 @@ func (c *LinkController) Run(ctx context.Context) error {
 	// Start monitor
 	if c.ros != nil { // ROS: counters through the API (ros_link.go)
 		go c.ros.run(ctx, c.rateCh)
+		if !c.ros.cfg.DryRun {
+			go c.ros.keepWrite(ctx)
+		}
 	} else {
 		go c.monitor.Run(ctx, c.rateCh)
 	}
@@ -162,39 +168,61 @@ func (c *LinkController) loop(ctx context.Context, healthC, statusC <-chan time.
 			return ctx.Err()
 
 		case stats := <-c.rateCh:
-			c.core.HandleRate(stats)
+			c.step("throughput", stats.Timestamp, func() { c.core.HandleRate(stats) })
 
 		case result := <-c.pingCh:
-			c.core.HandlePing(result)
+			c.step("ping", result.Timestamp, func() { c.core.HandlePing(result) })
 
 		case ev := <-c.rosEvents(): // ROS: ros_link.go
-			c.handleROSEvent(ev)
+			c.step("routeros event", time.Time{}, func() { c.handleROSEvent(ev) })
 
 		case <-statusC:
-			c.publishStatus()
+			c.step("status", time.Time{}, c.publishStatus)
 
 		case now := <-c.rosStatsC(): // ROS: ros_link.go
-			c.logger.Infof("%s", c.core.Core().ROSStatsLine(c.ros.reflGuard, now))
+			c.step("stats", time.Time{}, func() {
+				c.logger.Infof("%s%s", c.core.Core().ROSStatsLine(c.ros.reflGuard, now), c.lag.statsPart())
+			})
 		case cmd := <-c.ctrlCh:
-			cmd.err = cmd.fn(time.Now())
-			close(cmd.done)
+			c.step("command", time.Time{}, func() {
+				cmd.err = cmd.fn(time.Now())
+				close(cmd.done)
+			})
 
 		case <-c.unshapeTimerC():
-			c.checkUnshapeTime(time.Now())
+			c.step("unshape timer", time.Time{}, func() { c.checkUnshapeTime(time.Now()) })
 
 		case <-timerC(c.modeTimer):
-			c.checkModeTime(time.Now())
+			c.step("mode timer", time.Time{}, func() { c.checkModeTime(time.Now()) })
 
 		case <-healthC:
-			now := time.Now()
-			if promoted := c.replaceUnhealthy(now); len(promoted) > 0 { // ROS: ros_reflector.go
-				for _, r := range promoted {
-					c.core.ResetReflector(r, now)
+			c.step("reflector health", time.Time{}, func() {
+				now := time.Now()
+				if promoted := c.replaceUnhealthy(now); len(promoted) > 0 { // ROS: ros_reflector.go
+					for _, r := range promoted {
+						c.core.ResetReflector(r, now)
+					}
+					c.restartPingers()
 				}
-				c.restartPingers()
-			}
+			})
 		}
 	}
+}
+
+// step runs a step of the loop: fn handles an event of time at (zero: an
+// event without a time, such as a tick). It warns about the lag of the
+// event and notes a slow step (looplag.go).
+func (c *LinkController) step(what string, at time.Time, fn func()) {
+	start := time.Now()
+	if !at.IsZero() {
+		if msg, warn := c.lag.event(what, at, start); warn {
+			c.logger.Warnf("[%s] %s", c.name, msg)
+		} else if msg != "" {
+			c.logger.Infof("[%s] %s", c.name, msg)
+		}
+	}
+	fn()
+	c.lag.step(what, start, time.Now())
 }
 
 // publishStatus sends the status of the link to the status board. Only the

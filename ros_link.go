@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/go-routeros/routeros/v3"
@@ -45,8 +46,13 @@ type rosLink struct {
 	writeAPI rosAPI
 	events   chan rosEvent
 
+	// writeMu guards writeAPI, queueID and writeUsed: the goroutine of the
+	// controller writes the limit, keepWrite keeps the session.
+	writeMu   sync.Mutex
+	writeUsed time.Time // the last command of writeAPI
+	queueID   string
+
 	// Only the goroutine of the controller uses these.
-	queueID     string
 	lastWriteAt time.Time
 	reflGuard   *rosReflectorGuard
 	statsTicker *time.Ticker // routeros.stats_interval_min (nil: not started or off)
@@ -72,6 +78,49 @@ func newROSLink(cfg *RouterOSConfig, name string, logger *Logger) *rosLink {
 		events:    make(chan rosEvent, 10),
 		reflGuard: newROSReflectorGuard(cfg),
 	}
+}
+
+// rosWriteKeepalive is the most time without a command on the session of
+// the writes: then keepWrite runs a command (and connects again after an
+// error). On 03.12 23:38:30 the first write after 73 s connected again.
+const rosWriteKeepalive = 10 * time.Second
+
+// keepWrite keeps the session of the writes open until ctx ends: it
+// connects at the start, and runs a command after rosWriteKeepalive without
+// a write. A broken session connects again here, not at the next write in
+// the loop. It does not wait for a write: then it tries later.
+func (r *rosLink) keepWrite(ctx context.Context) {
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for {
+		if r.writeMu.TryLock() {
+			if time.Since(r.writeUsed) >= rosWriteKeepalive {
+				r.keepalive()
+			}
+			r.writeMu.Unlock()
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
+}
+
+// keepalive runs a command on writeAPI; after an error of the session it
+// connects again at once. The caller holds writeMu.
+func (r *rosLink) keepalive() {
+	r.writeUsed = time.Now()
+	_, err := r.writeAPI.Run("/system/identity/print")
+	if err == nil {
+		return
+	}
+	r.queueID = ""
+	if _, err2 := r.writeAPI.Run("/system/identity/print"); err2 != nil {
+		r.logger.Debugf("[%s] routeros write: keepalive: %v; %v", r.name, err, err2)
+		return
+	}
+	r.logger.Infof("[%s] routeros write: the session was broken (%v), connected again", r.name, err)
 }
 
 // logErr logs a read error: the first one, then at most each minute.
@@ -392,6 +441,9 @@ func (c *LinkController) SetLimit(dlKbps, ulKbps int) bool {
 // is safe also if the first one came through (it sets a value). An error
 // of RouterOS (!trap) is not tried again.
 func (r *rosLink) writeLimit(ml string) error {
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
+	defer func() { r.writeUsed = time.Now() }()
 	var err error
 	for attempt := 1; attempt <= 2; attempt++ {
 		err = r.writeOnce(ml)
@@ -434,10 +486,14 @@ func (c *LinkController) rosStop() {
 	if r == nil {
 		return
 	}
-	defer r.writeAPI.Close()
+	defer func() {
+		r.writeMu.Lock()
+		r.writeAPI.Close()
+		r.writeMu.Unlock()
+	}()
 	if r.statsTicker != nil {
 		r.statsTicker.Stop()
-		c.logger.Infof("%s", c.core.Core().ROSStatsLine(r.reflGuard, time.Now()))
+		c.logger.Infof("%s%s", c.core.Core().ROSStatsLine(r.reflGuard, time.Now()), c.lag.statsPart())
 	}
 	s := c.core.Core().ros
 	if r.cfg.StopDlKbps == 0 || !s.open || !s.known {

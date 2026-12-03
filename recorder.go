@@ -7,6 +7,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"encoding/json"
 	"fmt"
@@ -169,8 +170,16 @@ type recStateEvent struct {
 // Recorder writes events to a recording file. More than one goroutine can
 // use a Recorder at the same time. A nil *Recorder is valid and records
 // nothing.
+//
+// An event goes to a buffer in memory (pending, under mu); the flush loop
+// takes the buffer and writes it to the file under ioMu, without mu: a slow
+// disk does not stop the goroutine that records (the control loop).
 type Recorder struct {
-	mu       sync.Mutex
+	mu      sync.Mutex
+	pending bytes.Buffer // the events that wait for the flush loop
+	// ioMu guards the file and its writers (counter, gz, buf). Take it
+	// before mu, never mu before it.
+	ioMu     sync.Mutex
 	start    time.Time
 	file     *os.File
 	counter  *countingWriter
@@ -249,60 +258,102 @@ func (r *Recorder) flushLoop() {
 		case <-r.done:
 			return
 		case now := <-ticker.C:
-			r.mu.Lock()
+			r.ioMu.Lock()
 			if now.Sub(lastSync) < recordSyncInterval {
 				r.flushLocked()
-				r.mu.Unlock()
+				r.ioMu.Unlock()
 				continue
 			}
 			lastSync = now
 			r.checkpointLocked()
-			r.mu.Unlock()
+			r.ioMu.Unlock()
 			// The fsync is outside the lock: a slow USB drive must not
 			// stop the events (the rate control records them). Close
 			// waits for this loop, thus the file is still open. Also
 			// after a stop (for example at the size limit), the data
 			// that is in the file goes to the disk.
+			start := time.Now()
 			if err := syncFile(r.file); err != nil {
 				r.logger.Debugf("recording: fsync: %v", err)
 			}
+			noteStall("recording fsync", start)
 		}
 	}
 }
 
+// takePending returns the events that wait and empties the buffer. With
+// stopped, it returns nil.
+func (r *Recorder) takePending() []byte {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopped || r.pending.Len() == 0 {
+		return nil
+	}
+	data := bytes.Clone(r.pending.Bytes())
+	r.pending.Reset()
+	return data
+}
+
+// isStopped reports whether the recording stopped.
+func (r *Recorder) isStopped() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.stopped
+}
+
+// stop stops the recording (see stopLocked).
+func (r *Recorder) stop(reason string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.stopped {
+		r.stopLocked(reason)
+	}
+}
+
 // checkpointLocked writes the buffer, ends the gzip member and starts a new
-// member (see recordSyncInterval). The caller must hold r.mu, and it calls
-// fsync after it releases r.mu.
+// member (see recordSyncInterval). The caller must hold r.ioMu, and it
+// calls fsync after it releases r.ioMu.
 func (r *Recorder) checkpointLocked() {
-	r.flushLocked()
-	if r.stopped {
+	if !r.flushLocked() {
 		return
 	}
 	if r.gz != nil {
-		if err := r.gz.Close(); err != nil {
-			r.stopLocked(fmt.Sprintf("write error: %v", err))
+		start := time.Now()
+		err := r.gz.Close()
+		noteStall("recording write", start)
+		if err != nil {
+			r.stop(fmt.Sprintf("write error: %v", err))
 			return
 		}
 		r.gz.Reset(r.counter)
 	}
 }
 
-// flushLocked writes the buffer to the file. The caller must hold r.mu.
-func (r *Recorder) flushLocked() {
-	if r.stopped {
-		return
+// flushLocked writes the events that wait to the file. It returns false if
+// the recording stopped. The caller must hold r.ioMu.
+func (r *Recorder) flushLocked() bool {
+	data := r.takePending()
+	if r.isStopped() {
+		return false
 	}
-	err := r.buf.Flush()
+	start := time.Now()
+	_, err := r.buf.Write(data)
+	if err == nil {
+		err = r.buf.Flush()
+	}
 	if err == nil && r.gz != nil {
 		err = r.gz.Flush()
 	}
+	noteStall("recording write", start)
 	if err != nil {
-		r.stopLocked(fmt.Sprintf("write error: %v", err))
-		return
+		r.stop(fmt.Sprintf("write error: %v", err))
+		return false
 	}
 	if r.maxBytes > 0 && r.counter.n >= r.maxBytes {
-		r.stopLocked(fmt.Sprintf("the file is at the size limit (%d bytes)", r.maxBytes))
+		r.stop(fmt.Sprintf("the file is at the size limit (%d bytes)", r.maxBytes))
+		return false
 	}
+	return true
 }
 
 // stopLocked stops the recording. The program continues. The caller must
@@ -335,9 +386,16 @@ func (r *Recorder) Close() error {
 	close(r.done)
 	r.closed.Wait()
 
+	r.ioMu.Lock()
+	defer r.ioMu.Unlock()
+	var errs []error
+	if data := r.takePending(); data != nil {
+		if _, err := r.buf.Write(data); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	var errs []error
 	if !r.stopped {
 		if err := r.buf.Flush(); err != nil {
 			errs = append(errs, err)
@@ -364,20 +422,27 @@ func (r *Recorder) Close() error {
 	return nil
 }
 
+// recordPendingMax is the most bytes of events that wait for the disk: at
+// more, the recording stops (the disk is too slow for it).
+const recordPendingMax = 16 << 20
+
 func (r *Recorder) write(ev any) {
+	data, err := json.Marshal(ev)
+	start := time.Now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	noteStall("recording lock", start)
 	if r.stopped {
 		return
 	}
-	data, err := json.Marshal(ev)
 	if err != nil {
 		r.stopLocked(fmt.Sprintf("encoding event: %v", err))
 		return
 	}
-	data = append(data, '\n')
-	if _, err := r.buf.Write(data); err != nil {
-		r.stopLocked(fmt.Sprintf("write error: %v", err))
+	r.pending.Write(data)
+	r.pending.WriteByte('\n')
+	if r.pending.Len() > recordPendingMax {
+		r.stopLocked(fmt.Sprintf("%d MB of events wait for the disk: the disk is too slow", r.pending.Len()>>20))
 	}
 }
 

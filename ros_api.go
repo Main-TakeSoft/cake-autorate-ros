@@ -51,6 +51,7 @@ func newROSConn(r *RouterOSConfig, name string, logger *Logger) *rosConn {
 }
 
 func (c *rosConn) connect() error {
+	defer noteStall("connect "+c.name, time.Now())
 	pass, err := c.password()
 	if err != nil {
 		return err
@@ -77,6 +78,9 @@ func (c *rosConn) connect() error {
 // Run runs a command. After a network error or a timeout, the connection
 // closes; the next Run connects again.
 func (c *rosConn) Run(args ...string) ([]map[string]string, error) {
+	if len(args) > 0 {
+		defer noteStall("api "+c.name+" "+args[0], time.Now())
+	}
 	if c.client == nil {
 		if err := c.connect(); err != nil {
 			return nil, fmt.Errorf("connecting to %s: %w", c.addr, err)

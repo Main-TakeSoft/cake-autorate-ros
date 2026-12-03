@@ -14,6 +14,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // LogLevel represents the severity of a log message.
@@ -25,15 +26,94 @@ const (
 	LogError
 )
 
-// Logger provides leveled logging to file and stderr.
+// Logger provides leveled logging to file and stderr. With a file, a
+// goroutine writes the lines (logWriter): a slow disk does not stop the
+// goroutine that logs (the control loop). On 03.12 the log is on a USB
+// drive of the router.
 type Logger struct {
 	mu       sync.Mutex
 	debugOn  atomic.Bool // lock-free check for debug fast path
-	file     *os.File
+	file     *os.File    // the goroutine of out owns it after newLogger
 	path     string
 	stderr   io.Writer
 	logger   *log.Logger
 	maxBytes int64
+	out      *logWriter // nil without a file
+}
+
+// logQueue is the number of lines that wait for the disk; more are lost
+// (and counted).
+const logQueue = 4096
+
+// logWriter writes the lines of a Logger with a file in its own goroutine.
+type logWriter struct {
+	l       *Logger
+	lines   chan []byte
+	flush   chan chan struct{}
+	done    chan struct{}
+	closing sync.Once
+	lost    atomic.Int64
+}
+
+// Write queues a line (log.Logger calls it once for each line).
+func (w *logWriter) Write(p []byte) (int, error) {
+	line := append([]byte(nil), p...)
+	select {
+	case w.lines <- line:
+	default:
+		w.lost.Add(1)
+	}
+	return len(p), nil
+}
+
+func (w *logWriter) run() {
+	defer close(w.done)
+	for {
+		select {
+		case line, ok := <-w.lines:
+			if !ok {
+				return
+			}
+			w.write(line)
+		case ack := <-w.flush:
+			for n := len(w.lines); n > 0; n-- {
+				w.write(<-w.lines)
+			}
+			close(ack)
+		}
+	}
+}
+
+func (w *logWriter) write(line []byte) {
+	l := w.l
+	if n := w.lost.Swap(0); n > 0 {
+		w.put([]byte(fmt.Sprintf("%s [ERROR] %d log lines lost: the disk was too slow\n", time.Now().Format("2006/01/02 15:04:05.000000"), n)))
+	}
+	w.put(line)
+	l.maybeRotate()
+}
+
+func (w *logWriter) put(line []byte) {
+	l := w.l
+	start := time.Now()
+	_, _ = l.stderr.Write(line)
+	if l.file != nil {
+		_, _ = l.file.Write(line)
+	}
+	noteStall("log write", start)
+}
+
+// Flush waits until the queued lines are written.
+func (l *Logger) Flush() {
+	if l.out == nil {
+		return
+	}
+	ack := make(chan struct{})
+	select {
+	case l.out.flush <- ack:
+		<-ack
+	case <-l.out.done:
+	}
 }
 
 // NewLogger creates a new Logger. If filePath is non-empty, logs are also
@@ -59,27 +139,43 @@ func newLogger(debug bool, filePath string, maxSizeKB int, stderr io.Writer) (*L
 	}
 	l.debugOn.Store(debug)
 
-	writers := []io.Writer{stderr}
-
-	if filePath != "" {
-		f, err := os.OpenFile(filePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-		if err != nil {
-			return nil, fmt.Errorf("opening log file: %w", err)
-		}
-		l.file = f
-		writers = append(writers, f)
+	if filePath == "" {
+		l.logger = log.New(stderr, "", log.LstdFlags|log.Lmicroseconds)
+		return l, nil
 	}
-
-	l.logger = log.New(io.MultiWriter(writers...), "", log.LstdFlags|log.Lmicroseconds)
+	f, err := os.OpenFile(filePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		return nil, fmt.Errorf("opening log file: %w", err)
+	}
+	l.file = f
+	l.out = &logWriter{
+		l:     l,
+		lines: make(chan []byte, logQueue),
+		flush: make(chan chan struct{}),
+		done:  make(chan struct{}),
+	}
+	go l.out.run()
+	l.logger = log.New(l.out, "", log.LstdFlags|log.Lmicroseconds)
 	return l, nil
 }
 
-// Close closes the log file if open.
+// Close writes the queued lines and closes the log file if open. Lines
+// logged after Close are lost.
 func (l *Logger) Close() {
+	if l.out != nil {
+		l.out.closing.Do(func() {
+			l.mu.Lock()
+			l.logger.SetOutput(io.Discard)
+			close(l.out.lines)
+			l.mu.Unlock()
+			<-l.out.done
+		})
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.file != nil {
 		l.file.Close()
+		l.file = nil
 	}
 }
 
@@ -97,6 +193,11 @@ func (l *Logger) Infof(format string, args ...interface{}) {
 	l.logf("INFO", format, args...)
 }
 
+// Warnf logs a warning.
+func (l *Logger) Warnf(format string, args ...interface{}) {
+	l.logf("WARN", format, args...)
+}
+
 // Errorf logs an error message.
 func (l *Logger) Errorf(format string, args ...interface{}) {
 	l.logf("ERROR", format, args...)
@@ -108,10 +209,10 @@ func (l *Logger) logf(level, format string, args ...interface{}) {
 
 	msg := fmt.Sprintf(format, args...)
 	l.logger.Printf("[%s] %s", level, msg)
-
-	l.maybeRotate()
 }
 
+// maybeRotate rotates the log file at its size limit. Only the goroutine of
+// the logWriter calls it.
 func (l *Logger) maybeRotate() {
 	if l.file == nil || l.maxBytes <= 0 {
 		return
@@ -139,14 +240,12 @@ func (l *Logger) maybeRotate() {
 	f, err := os.OpenFile(l.path, flags, 0644)
 	if err != nil {
 		fmt.Fprintf(l.stderr, "[ERROR] log rotation: opening the log file failed: %v\n", err)
-		l.logger.SetOutput(l.stderr)
 		return
 	}
 	l.file = f
-	l.logger.SetOutput(io.MultiWriter(l.stderr, f))
+	note := fmt.Sprintf("log file truncated (exceeded %d KB)", l.maxBytes/1024)
 	if renamed {
-		l.logger.Printf("[INFO] log file rotated: %d KB of the last log in %s.1", size/1024, l.path)
-	} else {
-		l.logger.Printf("[INFO] log file truncated (exceeded %d KB)", l.maxBytes/1024)
+		note = fmt.Sprintf("log file rotated: %d KB of the last log in %s.1", size/1024, l.path)
 	}
+	l.out.put([]byte(fmt.Sprintf("%s [INFO] %s\n", time.Now().Format("2006/01/02 15:04:05.000000"), note)))
 }

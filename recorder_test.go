@@ -126,9 +126,9 @@ func TestRecorder_StopsAtSizeLimit(t *testing.T) {
 	for i := 0; i < 10000; i++ {
 		rec.Ping("test", PingResult{Reflector: "1.1.1.1", RTT: time.Millisecond, Timestamp: start})
 		if i%100 == 0 {
-			rec.mu.Lock()
+			rec.ioMu.Lock()
 			rec.flushLocked()
-			rec.mu.Unlock()
+			rec.ioMu.Unlock()
 		}
 	}
 	if err := rec.Close(); err != nil {
@@ -604,10 +604,10 @@ func TestRecorder_CheckpointKeepsDataBeforeDamage(t *testing.T) {
 	rec.Shaper("test", UL, 20000, start.Add(time.Second))
 	// The boundary is the byte count under the lock: the flush loop can
 	// write the header of the next member after the unlock.
-	rec.mu.Lock()
+	rec.ioMu.Lock()
 	rec.checkpointLocked()
 	good := rec.counter.n
-	rec.mu.Unlock()
+	rec.ioMu.Unlock()
 	rec.Shaper("test", UL, 30000, start.Add(2*time.Second))
 	if err := rec.Close(); err != nil {
 		t.Fatal(err)
