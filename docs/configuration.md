@@ -325,7 +325,7 @@ stall_recovery_ms: 500                  # icmp-timestamp only: set the rate back
 ```yaml
 log_to_file: true
 log_file_path: /var/log/cake-autorate.log
-log_file_max_size_kb: 2000    # The program truncates the log when it is larger than this
+log_file_max_size_kb: 2000    # At this size the log becomes <log_file_path>.1 (an older .1 is lost) and a new log starts: up to 2x this on disk
 debug: false                  # Write more log messages (or use the --debug flag)
 record_dir: /mnt/usb/rec      # Write a recording to this directory (empty: no recording)
 record_max_mb: 100            # Stop a recording at this size (0: no limit)
@@ -461,7 +461,7 @@ The defaults are the values of `--defaults`. In a `links` entry, set the interfa
 | `global_ping_response_timeout_s` | `10.0` | Minimum time since the last ping reply for the Stall state (s) |
 | `log_to_file` | `true` | Write the log to a file |
 | `log_file_path` | `/var/log/cake-autorate.log` | Path of the log file |
-| `log_file_max_size_kb` | `2000` | Maximum size of the log file (KB) |
+| `log_file_max_size_kb` | `2000` | Maximum size of the log file (KB); then it becomes `.1` (0: no limit) |
 | `debug` | `false` | Write more log messages |
 | `record_dir` | (empty) | Directory of the recordings. At each start, the program writes a new file in it. Empty: no recording |
 | `record_max_mb` | `100` | Stop a recording of `record_dir` at this size (MB). `0`: no limit |

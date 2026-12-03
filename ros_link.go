@@ -45,6 +45,7 @@ type rosLink struct {
 	queueID     string
 	lastWriteAt time.Time
 	reflGuard   *rosReflectorGuard
+	statsTicker *time.Ticker // routeros.stats_interval_min (nil: not started or off)
 
 	// Only the goroutine of run uses these.
 	started   bool
@@ -215,6 +216,7 @@ func (c *LinkController) initROS(recorder *Recorder) {
 	c.ros = newROSLink(r, c.name, c.logger)
 	c.core = NewRecordingCore(c.link, c.cfg, r.MTUDl, r.MTUUl, c, recorder, c.logger)
 	c.core.Core().EnableROS(r)
+	c.pingerMgr.quietRestarts = r.statsInterval() > 0
 	mode := "writes"
 	if r.DryRun {
 		mode = "DRY RUN (no writes)"
@@ -254,6 +256,23 @@ func (c *LinkController) handleROSEvent(ev rosEvent) {
 	}
 }
 
+// rosStatsC returns the ticks of the stats line (nil without RouterOS or
+// with stats_interval_min 0). The first call (in the loop) starts the
+// ticker.
+func (c *LinkController) rosStatsC() <-chan time.Time {
+	if c.ros == nil {
+		return nil
+	}
+	if c.ros.statsTicker == nil {
+		d := c.ros.cfg.statsInterval()
+		if d <= 0 {
+			return nil
+		}
+		c.ros.statsTicker = time.NewTicker(d)
+	}
+	return c.ros.statsTicker.C
+}
+
 // SetLimit implements LimitActuator. Only the goroutine of Run calls it.
 func (c *LinkController) SetLimit(dlKbps, ulKbps int) bool {
 	r := c.ros
@@ -290,6 +309,10 @@ func (c *LinkController) rosStop() {
 		return
 	}
 	defer r.writeAPI.Close()
+	if r.statsTicker != nil {
+		r.statsTicker.Stop()
+		c.logger.Infof("%s", c.core.Core().ROSStatsLine(r.reflGuard, time.Now()))
+	}
 	s := c.core.Core().ros
 	if r.cfg.StopDlKbps == 0 || !s.open || !s.known {
 		return

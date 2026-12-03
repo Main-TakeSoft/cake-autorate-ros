@@ -43,9 +43,13 @@ func runReplay(args []string) int {
 	minHighs := fs.String("minhigh", "", "comma-separated routeros.above_base_min_high_s variants (0: off), e.g. 0,10,15,20")
 	minHighGaps := fs.String("minhighgap", "", "comma-separated routeros.above_base_min_high_gap_s variants, e.g. 0,2,5")
 	recoverFulls := fs.String("recoverfull", "", "comma-separated routeros.base_recover_full_after_s variants (0: off), e.g. 0,60,90,180")
+	ulMinHighs := fs.String("ulminhigh", "", "comma-separated routeros.ul_above_base_min_high_s variants (0: off), e.g. 2,5")
+	ulUps := fs.String("ulup", "", "comma-separated routeros.ul_up_interval_s variants, e.g. 10,20,45")
+	downMaxUls := fs.String("downmaxul", "", "comma-separated routeros.down_max_steps_ul variants (0: no limit), e.g. 0,1,2")
+	downMaxs := fs.String("downmax", "", "comma-separated routeros.down_max_steps variants (0: no limit), e.g. 0,1,2,3")
 	replMins := fs.String("replmin", "", "comma-separated routeros.reflector_replace_min_interval_s variants (0: off), e.g. 0,30")
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "usage: %s replay [-modes M1,M2] [-config FILE]... [-thr T1,T2] [-minload P1,P2] [-recover S1,S2] [-idlebase 0,1] [-abovehold S1,S2] [-minhigh S1,S2] [-minhighgap S1,S2] [-recoverfull S1,S2] [-replmin S1,S2] RECORDING.jsonl[.gz]...\n", os.Args[0])
+		fmt.Fprintf(fs.Output(), "usage: %s replay [-modes M1,M2] [-config FILE]... [-thr T1,T2] [-minload P1,P2] [-recover S1,S2] [-idlebase 0,1] [-abovehold S1,S2] [-minhigh S1,S2] [-minhighgap S1,S2] [-recoverfull S1,S2] [-ulminhigh S1,S2] [-ulup S1,S2] [-downmax N1,N2] [-downmaxul N1,N2] [-replmin S1,S2] RECORDING.jsonl[.gz]...\n", os.Args[0])
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -82,6 +86,10 @@ func runReplay(args []string) int {
 		{"minhigh", "mh", minHighs, func(v *replayVariant, x float64) { v.minHighS = x }, nil},
 		{"minhighgap", "mg", minHighGaps, func(v *replayVariant, x float64) { v.minHighGapS = x }, nil},
 		{"recoverfull", "rf", recoverFulls, func(v *replayVariant, x float64) { v.recoverFullS = x }, nil},
+		{"ulminhigh", "umh", ulMinHighs, func(v *replayVariant, x float64) { v.ulMinHighS = x }, nil},
+		{"ulup", "uup", ulUps, func(v *replayVariant, x float64) { v.ulUpS = x }, nil},
+		{"downmax", "dm", downMaxs, func(v *replayVariant, x float64) { v.downMax = x }, func(x float64) bool { return x == float64(int(x)) }},
+		{"downmaxul", "dmu", downMaxUls, func(v *replayVariant, x float64) { v.downMaxUl = x }, func(x float64) bool { return x == float64(int(x)) }},
 		{"replmin", "rm", replMins, func(v *replayVariant, x float64) { v.replMinS = x }, nil},
 	}
 
@@ -112,7 +120,7 @@ func runReplay(args []string) int {
 	for _, d := range dims {
 		vals, err := parseFloats(*d.vals)
 		if err == nil && d.check != nil && slicesAny(vals, func(x float64) bool { return !d.check(x) }) {
-			err = fmt.Errorf("values 0 or 1")
+			err = fmt.Errorf("bad value")
 		}
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: -%s: %v\n", d.flag, err)
@@ -148,8 +156,8 @@ func runReplay(args []string) int {
 	code := 0
 	for _, path := range fs.Args() {
 		fmt.Printf("%s\n", path)
-		fmt.Printf("  %-40s %6s %7s %5s %5s %5s %5s %5s %5s %5s %5s %5s %5s %8s %8s %7s %7s\n",
-			"variant", "hours", "writes", "w/h", "down", "up", "rec", "rfull", "idle", "held", "ahold", "mhold", "repl", "mean dl", "mean ul", "dl min", "dl max")
+		fmt.Printf("  %-40s %6s %7s %5s %5s %5s %5s %5s %5s %5s %5s %5s %5s %5s %8s %8s %7s %7s\n",
+			"variant", "hours", "writes", "w/h", "down", "up", "rec", "rfull", "idle", "held", "ahold", "mhold", "blk", "repl", "mean dl", "mean ul", "dl min", "dl max")
 		rec, err := replayROSRecorded(path)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %s: %v\n", path, err)
@@ -213,13 +221,17 @@ type replayVariant struct {
 	minHighGapS  float64 // routeros.above_base_min_high_gap_s, -1: unchanged
 	recoverFullS float64 // routeros.base_recover_full_after_s, -1: unchanged
 	replMinS     float64 // routeros.reflector_replace_min_interval_s, -1: unchanged
+	downMax      float64 // routeros.down_max_steps, -1: unchanged
+	downMaxUl    float64 // routeros.down_max_steps_ul, -1: unchanged
+	ulMinHighS   float64 // routeros.ul_above_base_min_high_s, -1: unchanged
+	ulUpS        float64 // routeros.ul_up_interval_s, -1: unchanged
 	mode         string  // "config": the mode of the config
 }
 
 // newReplayVariant returns a variant that changes nothing.
 func newReplayVariant(base *Config) replayVariant {
 	return replayVariant{base: base, thrMs: -1, minLoadPct: -1, recoverS: -1, idleBase: -1,
-		aboveHoldS: -1, minHighS: -1, minHighGapS: -1, recoverFullS: -1, replMinS: -1, mode: "config"}
+		aboveHoldS: -1, minHighS: -1, minHighGapS: -1, recoverFullS: -1, replMinS: -1, downMax: -1, downMaxUl: -1, ulMinHighS: -1, ulUpS: -1, mode: "config"}
 }
 
 // config returns a copy of cfg with the changes of the variant.
@@ -274,6 +286,21 @@ func (v replayVariant) config(header *Config) (*Config, error) {
 		f := v.recoverFullS
 		ros.BaseRecoverFullAfterS = &f
 	}
+	if v.ulMinHighS >= 0 {
+		h := v.ulMinHighS
+		ros.UlAboveBaseMinHighS = &h
+	}
+	if v.ulUpS >= 0 {
+		u := v.ulUpS
+		ros.UlUpIntervalS = &u
+	}
+	if v.downMax >= 0 {
+		ros.DownMaxSteps = int(v.downMax)
+	}
+	if v.downMaxUl >= 0 {
+		n := int(v.downMaxUl)
+		ros.DownMaxStepsUl = &n
+	}
 	if v.replMinS >= 0 {
 		m := v.replMinS
 		ros.ReflectorReplaceMinIntervalS = &m
@@ -291,6 +318,11 @@ type replayStats struct {
 	minHighHeld    int // high load episodes held by above_base_min_high_s
 	recoverFull    int // writes to the base rate by base_recover_full_after_s
 	replaced       int // replacements of reflectors (recorded: reflector resets)
+	// blocked: episodes of high load without a step above the base rate,
+	// by direction and cause (ros_stats.go). Not in the recorded line.
+	blocked     [2][rosBlockCauses]int
+	haveBlocked bool
+	cuts        [2]rosCuts // the decreases on bufferbloat
 	// episodes are the lengths of the high load of each direction (DL,
 	// UL): with above_base_min_high_gap_s (gap) and with each low sample
 	// as a break (strict).
@@ -342,8 +374,18 @@ func (s *replayStats) print(name string) {
 	if s.failed > 0 {
 		writes += fmt.Sprintf("(-%d)", s.failed)
 	}
-	fmt.Printf("  %-40s %6.2f %7s %5.0f %5d %5d %5d %5d %5d %5d %5d %5d %5d %8s %8s %6dM %6dM\n",
-		name, s.hours, writes, wph, s.down, s.up, s.recover, s.recoverFull, s.idle, s.held, s.aboveHeld, s.minHighHeld, s.replaced,
+	blk := "-"
+	if s.haveBlocked {
+		n := 0
+		for i := range s.blocked {
+			for _, v := range s.blocked[i] {
+				n += v
+			}
+		}
+		blk = fmt.Sprint(n)
+	}
+	fmt.Printf("  %-40s %6.2f %7s %5.0f %5d %5d %5d %5d %5d %5d %5d %5d %5s %5d %8s %8s %6dM %6dM\n",
+		name, s.hours, writes, wph, s.down, s.up, s.recover, s.recoverFull, s.idle, s.held, s.aboveHeld, s.minHighHeld, blk, s.replaced,
 		mean(s.sumDl), mean(s.sumUl), s.minDl/1000, s.maxDl/1000)
 }
 
@@ -469,7 +511,7 @@ func (replayActor) SetLimit(int, int) bool { return true }
 // replayROS replays a recording with a mode ("config": the mode of the
 // config).
 func replayROS(path string, v replayVariant) (*replayStats, error) {
-	st := &replayStats{}
+	st := &replayStats{haveBlocked: true}
 	var core *Core
 	var linkName string
 	var refl *replayReflectors
@@ -568,6 +610,17 @@ func replayROS(path string, v replayVariant) (*replayStats, error) {
 	for i := range st.episodes {
 		st.episodes[i].finish()
 	}
+	if core != nil {
+		// The episodes that last until the end of the recording.
+		for _, dir := range Directions() {
+			i := dirIdx(dir)
+			if h := core.ros.high[i]; !h.since.IsZero() {
+				core.rosEpisodeEnd(dir, h.last.Sub(h.since))
+			}
+		}
+		st.blocked = core.ros.blocked
+		st.cuts = core.ros.cuts
+	}
 	return st, err
 }
 
@@ -633,6 +686,20 @@ func (s *replayStats) printEpisodes() {
 	for i, name := range []string{"dl", "ul"} {
 		e := &s.episodes[i]
 		fmt.Printf("      high load %s: gap %gs %s; strict %s\n", name, s.episodeGap.Seconds(), f(e.gapN, e.gapMax), f(e.strictN, e.strictMax))
+		if k := s.cuts[i]; k.n > 0 {
+			fmt.Printf("      bb cuts %s: %d, steps mean %.1f max %d, limited by down_max_steps %d\n",
+				name, k.n, float64(k.steps)/float64(k.n), k.maxSteps, k.capped)
+		}
+		n, parts := 0, []string{}
+		for c, v := range s.blocked[i] {
+			if v > 0 {
+				n += v
+				parts = append(parts, fmt.Sprintf("%s %d", rosBlockNames[c], v))
+			}
+		}
+		if n > 0 {
+			fmt.Printf("      blocked %s: %d without a step above base [%s]\n", name, n, strings.Join(parts, ", "))
+		}
 	}
 }
 

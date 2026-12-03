@@ -59,6 +59,11 @@ type PingerManager struct {
 	// The calibration probe counts them: a request without a result
 	// at the end of the probe is lost. It must be safe for parallel calls.
 	onSend func(reflector string)
+	// quietRestarts: only the first start of the pingers goes to the
+	// INFO log; the next ones (IDLE -> RUNNING, a replacement of a
+	// reflector) go to the debug log (ROS: the stats line counts them).
+	quietRestarts bool
+	started       bool
 }
 
 // NewPingerManager creates a new pinger manager for a specific link.
@@ -114,7 +119,12 @@ func (pm *PingerManager) Run(ctx context.Context, resultCh chan<- PingResult) {
 	stagger := interval / time.Duration(len(active))
 	deadline := time.Duration(pm.cfg.ReflectorResponseDeadlineS * float64(time.Second))
 
-	pm.logger.Infof("[%s] starting %d pingers with %v interval", pm.link.Name, len(active), interval)
+	logf := pm.logger.Infof
+	if pm.quietRestarts && pm.started {
+		logf = pm.logger.Debugf
+	}
+	pm.started = true
+	logf("[%s] starting %d pingers with %v interval", pm.link.Name, len(active), interval)
 
 	var wg sync.WaitGroup
 	for i, reflector := range active {

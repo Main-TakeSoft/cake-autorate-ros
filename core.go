@@ -905,7 +905,11 @@ func (c *Core) getDirState(dir Direction) *dirState {
 }
 
 func (c *Core) transitionTo(newState State) {
-	c.logger.Infof("[%s] state: %s -> %s", c.name, c.state, newState)
+	if c.rosTransition(newState) { // ROS: ros_stats.go (counted in the stats line)
+		c.logger.Debugf("[%s] state: %s -> %s", c.name, c.state, newState)
+	} else {
+		c.logger.Infof("[%s] state: %s -> %s", c.name, c.state, newState)
+	}
 	c.state = newState
 }
 

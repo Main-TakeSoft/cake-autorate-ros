@@ -56,6 +56,15 @@ type RouterOSConfig struct {
 	// DownHysteresisKbps: a decrease only when the rate of the algorithm is
 	// this much below the applied limit.
 	DownHysteresisKbps int `yaml:"down_hysteresis_kbps" json:"down_hysteresis_kbps"`
+	// DownMaxSteps: one decrease on bufferbloat goes at most this many
+	// steps below the applied limit; the next decrease waits for a new
+	// detection. The rate of the algorithm comes from the achieved rate:
+	// at the start of a load (a speed test), bufferbloat at a load of 50%
+	// gave one write from 200M to the minimum rate. 0: no limit.
+	DownMaxSteps int `yaml:"down_max_steps" json:"down_max_steps,omitempty"`
+	// DownMaxStepsUl: down_max_steps of the upload (in steps of the
+	// upload). Default: down_max_steps.
+	DownMaxStepsUl *int `yaml:"down_max_steps_ul" json:"down_max_steps_ul,omitempty"`
 	// DownMinLoadPct: a decrease on bufferbloat only when the load of the
 	// direction (the peak throughput in the last DownLoadWindowS, against
 	// the applied limit) is at least this percentage. 0: always. On LTE,
@@ -84,6 +93,12 @@ type RouterOSConfig struct {
 	// below high_load_thr starts the time again. The next steps above the
 	// base rate wait only up_interval_s. Default: 15. 0: off.
 	AboveBaseMinHighS *float64 `yaml:"above_base_min_high_s" json:"above_base_min_high_s,omitempty"`
+	// UlAboveBaseMinHighS: above_base_min_high_s of the upload (the upload
+	// phase of a speed test is ~10 s, the step is small). Default:
+	// above_base_min_high_s.
+	UlAboveBaseMinHighS *float64 `yaml:"ul_above_base_min_high_s" json:"ul_above_base_min_high_s,omitempty"`
+	// UlUpIntervalS: up_interval_s of the upload. Default: up_interval_s.
+	UlUpIntervalS *float64 `yaml:"ul_up_interval_s" json:"ul_up_interval_s,omitempty"`
 	// AboveBaseMinHighGapS: low load shorter than this (since the last
 	// sample with high load) does not break the high load of
 	// above_base_min_high_s. On LTE the samples jump around high_load_thr.
@@ -105,6 +120,13 @@ type RouterOSConfig struct {
 	// IdleRestoreBase: in IDLE (no pings, the state before the sleep is
 	// old), set the base rates with one write. Default: true.
 	IdleRestoreBase *bool `yaml:"idle_restore_base" json:"idle_restore_base,omitempty"`
+	// StatsIntervalMin: each this many minutes, one INFO line with the
+	// limit, the state and the counts of the period (writes by cause, holds,
+	// blocked episodes of high load, reflectors, missed replies, IDLE <->
+	// RUNNING). It is also a heartbeat. With it, the changes IDLE <->
+	// RUNNING and the restarts of the pingers go to the debug log.
+	// Default: 15. 0: off.
+	StatsIntervalMin *float64 `yaml:"stats_interval_min" json:"stats_interval_min,omitempty"`
 	// LogTimestamps: the date and time at the start of each log line.
 	// RouterOS and the log collectors add their own time. Default: true.
 	LogTimestamps *bool `yaml:"log_timestamps" json:"log_timestamps,omitempty"`
@@ -198,6 +220,10 @@ func (r *RouterOSConfig) applyDefaults() {
 		v := true
 		r.IdleRestoreBase = &v
 	}
+	if r.StatsIntervalMin == nil {
+		v := defaultStatsIntervalMin
+		r.StatsIntervalMin = &v
+	}
 	if r.LogTimestamps == nil {
 		v := true
 		r.LogTimestamps = &v
@@ -241,6 +267,12 @@ func (r *RouterOSConfig) validate(c *Config) error {
 	if r.aboveBaseMinHigh() < 0 {
 		return fmt.Errorf("routeros: above_base_min_high_s must not be negative (0: off)")
 	}
+	if r.ulAboveBaseMinHigh() < 0 {
+		return fmt.Errorf("routeros: ul_above_base_min_high_s must not be negative (0: off)")
+	}
+	if r.ulUpInterval() < secondsDur(r.MinWriteIntervalS) {
+		return fmt.Errorf("routeros: ul_up_interval_s must be >= min_write_interval_s")
+	}
 	if r.aboveBaseMinHighGap() < 0 {
 		return fmt.Errorf("routeros: above_base_min_high_gap_s must not be negative")
 	}
@@ -249,6 +281,12 @@ func (r *RouterOSConfig) validate(c *Config) error {
 	}
 	if r.reflectorReplaceMinInterval() < 0 || r.reflectorReplaceMaxPerMin() < 0 {
 		return fmt.Errorf("routeros: reflector_replace_min_interval_s and reflector_replace_max_per_min must not be negative (0: off)")
+	}
+	if v := r.statsInterval(); v < 0 || (v > 0 && v < time.Minute) {
+		return fmt.Errorf("routeros: stats_interval_min must be 0 (off) or 1 or more")
+	}
+	if r.DownMaxSteps < 0 || r.downMaxStepsUl() < 0 {
+		return fmt.Errorf("routeros: down_max_steps and down_max_steps_ul must not be negative (0: no limit)")
 	}
 	if r.DownHysteresisKbps < 0 {
 		return fmt.Errorf("routeros: down_hysteresis_kbps must not be negative")
@@ -330,6 +368,7 @@ func (r *RouterOSConfig) aboveBaseHold() time.Duration {
 // Defaults of the keys that an old recording does not have.
 const (
 	defaultAboveBaseMinHighS            = 15.0
+	defaultStatsIntervalMin             = 15.0
 	defaultAboveBaseMinHighGapS         = 2.0
 	defaultBaseRecoverFullAfterS        = 90.0
 	defaultReflectorReplaceMinIntervalS = 30.0
@@ -379,6 +418,40 @@ func (r *RouterOSConfig) reflectorReplaceMaxPerMin() int {
 }
 
 // idleRestoreBase is idle_restore_base (default: true).
+// ulAboveBaseMinHigh is ul_above_base_min_high_s (default:
+// above_base_min_high_s).
+func (r *RouterOSConfig) ulAboveBaseMinHigh() time.Duration {
+	if r.UlAboveBaseMinHighS == nil {
+		return r.aboveBaseMinHigh()
+	}
+	return secondsDur(*r.UlAboveBaseMinHighS)
+}
+
+// ulUpInterval is ul_up_interval_s (default: up_interval_s).
+func (r *RouterOSConfig) ulUpInterval() time.Duration {
+	if r.UlUpIntervalS == nil {
+		return secondsDur(r.UpIntervalS)
+	}
+	return secondsDur(*r.UlUpIntervalS)
+}
+
+// downMaxStepsUl is down_max_steps_ul (default: down_max_steps).
+func (r *RouterOSConfig) downMaxStepsUl() int {
+	if r.DownMaxStepsUl == nil {
+		return r.DownMaxSteps
+	}
+	return *r.DownMaxStepsUl
+}
+
+// statsInterval is stats_interval_min (default 15; 0: off).
+func (r *RouterOSConfig) statsInterval() time.Duration {
+	m := defaultStatsIntervalMin
+	if r.StatsIntervalMin != nil {
+		m = *r.StatsIntervalMin
+	}
+	return time.Duration(m * float64(time.Minute))
+}
+
 func (r *RouterOSConfig) idleRestoreBase() bool {
 	return r.IdleRestoreBase == nil || *r.IdleRestoreBase
 }
@@ -437,16 +510,21 @@ func printROSDefaults() {
 	fmt.Printf("#   up_interval_s: %g\n", r.UpIntervalS)
 	fmt.Printf("#   up_only_high_load: %t\n", r.UpOnlyHighLoad)
 	fmt.Printf("#   down_hysteresis_kbps: %d\n", r.DownHysteresisKbps)
+	fmt.Printf("#   down_max_steps: %d  # one decrease on bufferbloat at most this many steps; 0: no limit\n", r.DownMaxSteps)
+	fmt.Printf("#   down_max_steps_ul: %d  # default down_max_steps\n", r.downMaxStepsUl())
 	fmt.Printf("#   down_min_load_pct: %g  # 0: off\n", r.DownMinLoadPct)
 	fmt.Printf("#   down_load_window_s: %g\n", r.DownLoadWindowS)
 	fmt.Printf("#   base_recover_interval_s: %g  # default up_interval_s; 0: off\n", *r.BaseRecoverIntervalS)
 	fmt.Printf("#   above_base_hold_s: %g  # decay above base: 1 step after this low load; default up_interval_s; 0: off\n", *r.AboveBaseHoldS)
 	fmt.Printf("#   above_base_min_high_s: %g  # first step above base after this high load; 0: off\n", *r.AboveBaseMinHighS)
 	fmt.Printf("#   above_base_min_high_gap_s: %g  # low load shorter than this is no break of the high load\n", *r.AboveBaseMinHighGapS)
+	fmt.Printf("#   ul_above_base_min_high_s: %g  # default above_base_min_high_s\n", r.ulAboveBaseMinHigh().Seconds())
+	fmt.Printf("#   ul_up_interval_s: %g  # default up_interval_s\n", r.ulUpInterval().Seconds())
 	fmt.Printf("#   base_recover_full_after_s: %g  # below base: one write to base after this low load; 0: off\n", *r.BaseRecoverFullAfterS)
 	fmt.Printf("#   reflector_replace_min_interval_s: %g  # 0: off\n", *r.ReflectorReplaceMinIntervalS)
 	fmt.Printf("#   reflector_replace_max_per_min: %d  # 0: no limit\n", *r.ReflectorReplaceMaxPerMin)
 	fmt.Printf("#   idle_restore_base: %t\n", *r.IdleRestoreBase)
+	fmt.Printf("#   stats_interval_min: %g  # stats line (heartbeat); 0: off\n", r.statsInterval().Minutes())
 	fmt.Printf("#   log_timestamps: %t\n", *r.LogTimestamps)
 	fmt.Printf("#   gate_interface: %s\n", r.GateInterface)
 	fmt.Printf("#   gate_interval_s: %g\n", r.GateIntervalS)

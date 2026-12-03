@@ -69,6 +69,10 @@ routeros:
   # obciążenia (>= high_load_thr). Krótki zryw nie podnosi limitu ponad base.
   # Kolejne kroki ponad base - jak dotąd (up_interval_s). Domyślnie 15, 0 = wył.
   above_base_min_high_s: 15
+  # To samo dla UL osobno (krok UL 5M, faza UL speedtestu ~10 s); domyślnie
+  # = above_base_min_high_s i up_interval_s. ul_up_interval_s >= min_write_interval_s.
+  ul_above_base_min_high_s: 2
+  ul_up_interval_s: 10
   # Przerwa: niskie obciążenie krótsze niż tyle s (od ostatniej wysokiej próbki)
   # nie zeruje licznika - na LTE próbki co 500 ms skaczą wokół progu.
   # Domyślnie 2; 0 = każda niska próbka zeruje. Długości epizodów: replay.
@@ -87,8 +91,24 @@ routeros:
   reflector_replace_max_per_min: 2
   # W IDLE (brak pingów) ustaw base jednym zapisem, jeśli limit != base.
   idle_restore_base: true
+  # Co tyle minut linia INFO ze statystykami okresu (limit, stan, zapisy wg
+  # przyczyny, wstrzymania, epizody bez kroku ponad base, reflektory, pingi bez
+  # odpowiedzi) - też heartbeat. Z nią przejścia RUNNING<->IDLE i restarty
+  # pingerów idą do debug. Domyślnie 15, 0 = wyłączone.
+  stats_interval_min: 15
   # false: bez daty/czasu na początku linii logu (RouterOS/VictoriaLogs dodają własny).
   log_timestamps: true
+  # Jedno cięcie na bufferbloat najwyżej o tyle kroków od bieżącego limitu;
+  # kolejne dopiero po ponownym wykryciu. Bez tego przy rozpędzaniu (speedtest,
+  # load ~50%) nowy limit = achieved x 0,75-0,99 dawał 200M -> 80M jednym zapisem.
+  # 0 = bez limitu (jak dotąd). Dobór: replay -downmax 0,1,2,3.
+  # W krokach kierunku (DL dl_step_kbps, UL ul_step_kbps). Z down_max_steps > 0
+  # min_rate_kbps (sekcja links) może być niżej (np. DL 100-120M): limit nie
+  # spada już skokowo do min jednym cięciem; min to dolna granica przy długim
+  # spadku pojemności, nie ochrona przed jednym przesadnym cięciem.
+  down_max_steps: 2
+  # Osobno dla UL; domyślnie = down_max_steps.
+  # down_max_steps_ul: 2
   down_hysteresis_kbps: 0      # np. 5000: nie schodź o krok przy drobnym spadku
   # Spadek z powodu bufferbloat tylko przy obciążeniu kierunku >= progu
   # (szczyt z ostatnich down_load_window_s względem limitu). Na LTE opóźnienie

@@ -68,16 +68,24 @@ type LimitActuator interface {
 type rosState struct {
 	step              [2]int
 	minWriteInterval  time.Duration
-	upInterval        time.Duration
+	upInterval        [2]time.Duration // up_interval_s (UL: ul_up_interval_s)
 	upOnlyHighLoad    bool
 	downHysteresisKbp float64
+	downMaxSteps      [2]int  // in steps of the direction; 0: a decrease on bufferbloat has no limit of steps
 	downMinLoad       float64 // fraction, 0: off
 	downLoadWindow    time.Duration
-	recoverInterval   time.Duration // 0: no recovery
-	aboveHold         time.Duration // 0: no hold of the decay above the base rate
-	minHigh           time.Duration // 0: the first step above the base rate does not wait
-	recoverFull       time.Duration // 0: no full recovery to the base rate
+	recoverInterval   time.Duration    // 0: no recovery
+	aboveHold         time.Duration    // 0: no hold of the decay above the base rate
+	minHigh           [2]time.Duration // 0: the first step above the base rate does not wait (UL: ul_above_base_min_high_s)
+	recoverFull       time.Duration    // 0: no full recovery to the base rate
 	idleRestoreBase   bool
+	// quiet: the changes RUNNING <-> IDLE go to the debug log (the stats
+	// line counts them).
+	quiet bool
+	// blockMin is the length of high load from which an episode without a
+	// step above the base rate is counted as blocked (above_base_min_high_s,
+	// at least rosBlockMinDefault).
+	blockMin [2]time.Duration
 
 	// samples are the throughput samples of the last downLoadWindow.
 	samples []rosSample
@@ -132,6 +140,26 @@ type rosState struct {
 	// recoverFullWrites: writes to the base rate by
 	// base_recover_full_after_s (also in recoverWrites).
 	recoverFullWrites int
+	// downBBWrites, decayWrites: decreases on bufferbloat and by the decay
+	// (in downWrites; a decrease of another cause, e.g. above the maximum
+	// rate, is in neither).
+	downBBWrites, decayWrites int
+	// cuts are the decreases on bufferbloat of each direction: their
+	// number of steps (sum, max) and how many down_max_steps limited.
+	cuts [2]rosCuts
+	// pings, timeouts: the pings and the missed replies in RUNNING.
+	pings, timeouts int
+	// toIdle, toRunning: the changes of the state RUNNING <-> IDLE.
+	toIdle, toRunning int
+	// ep is the episode of high load of each direction, for the count of
+	// the episodes without a step above the base rate (blocked).
+	ep [2]rosUpEpisode
+	// blocked: episodes of high load of at least blockMin without a step
+	// above the base rate, by direction and by cause.
+	blocked [2][rosBlockCauses]int
+	// statsPrev: the counters at the last stats line.
+	statsPrev rosCounters
+	statsAt   time.Time
 
 	// why collects the causes of the rate changes of each direction since
 	// its last write, for the log of the next write.
@@ -155,6 +183,7 @@ type rosWhy struct {
 	recoverFull  time.Duration // the change is the full recovery after this low load
 	lowLoadFor   time.Duration // decay above the base rate after this low load (above_base_hold_s)
 	idle         bool          // the change is the base rate after IDLE
+	cappedFrom   int           // down_max_steps limited the decrease to this limit (kbps)
 }
 
 type rosSample struct {
@@ -181,8 +210,9 @@ func (c *Core) rosAfterRate(stats RateStats) {
 	for _, dir := range Directions() {
 		i := dirIdx(dir)
 		high := c.getDirState(dir).loadPercent >= c.cfg.HighLoadThr
-		if _, ended := s.high[i].update(stats.Timestamp, high, s.minHighGap); ended {
+		if d, ended := s.high[i].update(stats.Timestamp, high, s.minHighGap); ended {
 			s.upHeld[i] = false
+			c.rosEpisodeEnd(dir, d)
 		}
 		if high {
 			s.highLoadAt[i] = stats.Timestamp
@@ -219,6 +249,12 @@ func (c *Core) rosAfterPing(p PingResult) {
 	s := c.ros
 	if s == nil {
 		return
+	}
+	if c.state == StateRunning {
+		s.pings++
+		if p.Timeout {
+			s.timeouts++
+		}
 	}
 	if !p.Timeout && c.state == StateRunning {
 		for _, dir := range Directions() {
@@ -259,7 +295,7 @@ func (c *Core) rosAfterPing(p PingResult) {
 }
 
 // describe returns the causes of a change of the direction for the log.
-func (w *rosWhy) describe(c *Core, dir Direction, from, to int) string {
+func (w *rosWhy) describe(c *Core, dir Direction, from, to int, now time.Time) string {
 	ds := c.getDirState(dir)
 	var b strings.Builder
 	base := c.link.DirConfig(dir).BaseRateKbps
@@ -271,10 +307,17 @@ func (w *rosWhy) describe(c *Core, dir Direction, from, to int) string {
 	case to > from && w.recover:
 		fmt.Fprintf(&b, "up: recover to base %d kbps (1 step; load %.0f%%)", base, 100*ds.loadPercent)
 	case to > from:
-		fmt.Fprintf(&b, "up: high load %.0f%%", 100*ds.loadPercent)
+		fmt.Fprintf(&b, "up: high load %.0f%%, window %d/%d (thr %d)",
+			100*ds.loadPercent, ds.delayWindowCount, len(ds.delayWindow), c.cfg.BufferbloatDetectionThr)
+		if w.bbDecreases > 0 {
+			fmt.Fprintf(&b, ", %d decreases on bufferbloat before", w.bbDecreases)
+		}
 	case w.bbDecreases > 0:
 		fmt.Fprintf(&b, "down: bufferbloat, %d decreases, window %d/%d (thr %d), achieved %.0f kbps",
 			w.bbDecreases, w.windowCount, len(ds.delayWindow), c.cfg.BufferbloatDetectionThr, w.achievedKbps)
+		if w.cappedFrom > 0 {
+			fmt.Fprintf(&b, ", down_max_steps %d (rate %d kbps)", c.ros.downMaxSteps[dirIdx(dir)], w.cappedFrom)
+		}
 	case w.decays > 0:
 		fmt.Fprintf(&b, "down: decay to base %d kbps (%d steps", base, w.decays)
 		if w.lowLoadFor > 0 {
@@ -285,7 +328,11 @@ func (w *rosWhy) describe(c *Core, dir Direction, from, to int) string {
 		fmt.Fprintf(&b, "down: rate reset (state %s)", c.state)
 	}
 	if w.maxDeltaUs > 0 {
-		fmt.Fprintf(&b, "; max delta %.1f ms > thr %.1f ms (%s, RTT %.1f ms)",
+		// The pings over the threshold since the last change of the
+		// direction (the start of the collection), not only at the
+		// decision.
+		fmt.Fprintf(&b, "; since the last change (%.0fs): max delta %.1f ms > thr %.1f ms (%s, RTT %.1f ms)",
+			now.Sub(c.ros.lastChange[dirIdx(dir)]).Seconds(),
 			w.maxDeltaUs/1000, w.thrUs/1000, w.maxDeltaRefl, float64(w.maxDeltaRTT.Microseconds())/1000)
 		refl := make([]string, 0, len(w.overThr))
 		for r := range w.overThr {
@@ -296,10 +343,17 @@ func (w *rosWhy) describe(c *Core, dir Direction, from, to int) string {
 		for i, r := range refl {
 			parts[i] = fmt.Sprintf("%s×%d", r, w.overThr[r])
 		}
-		fmt.Fprintf(&b, "; over thr: %s (%d of %d reflectors; OWD %d, RTT/2 %d pings)",
-			strings.Join(parts, " "), len(refl), len(c.reflectors), w.owdPings, w.rttPings)
+		fmt.Fprintf(&b, "; over thr: %s (%d of %d active reflectors; OWD %d, RTT/2 %d pings)",
+			strings.Join(parts, " "), len(refl), c.activeReflectors(), w.owdPings, w.rttPings)
 	}
 	return b.String()
+}
+
+// activeReflectors is the number of the pingers (the active reflectors).
+// c.reflectors also keeps the baselines of the reflectors that a
+// replacement made inactive.
+func (c *Core) activeReflectors() int {
+	return min(c.cfg.PingerCount, len(c.link.Reflectors))
 }
 
 func dirIdx(dir Direction) int {
@@ -314,17 +368,20 @@ func (c *Core) EnableROS(r *RouterOSConfig) {
 	c.ros = &rosState{
 		step:              [2]int{r.DlStepKbps, r.UlStepKbps},
 		minWriteInterval:  secondsDur(r.MinWriteIntervalS),
-		upInterval:        secondsDur(r.UpIntervalS),
+		upInterval:        [2]time.Duration{secondsDur(r.UpIntervalS), r.ulUpInterval()},
 		upOnlyHighLoad:    r.UpOnlyHighLoad,
 		downHysteresisKbp: float64(r.DownHysteresisKbps),
+		downMaxSteps:      [2]int{r.DownMaxSteps, r.downMaxStepsUl()},
 		downMinLoad:       r.DownMinLoadPct / 100,
 		downLoadWindow:    secondsDur(r.DownLoadWindowS),
 		recoverInterval:   r.recoverInterval(),
 		aboveHold:         r.aboveBaseHold(),
-		minHigh:           r.aboveBaseMinHigh(),
+		minHigh:           [2]time.Duration{r.aboveBaseMinHigh(), r.ulAboveBaseMinHigh()},
 		minHighGap:        r.aboveBaseMinHighGap(),
 		recoverFull:       r.recoverFullAfter(),
 		idleRestoreBase:   r.idleRestoreBase(),
+		quiet:             r.statsInterval() > 0,
+		blockMin:          [2]time.Duration{max(r.aboveBaseMinHigh(), rosBlockMinDefault), max(r.ulAboveBaseMinHigh(), rosBlockMinDefault)},
 	}
 }
 
@@ -459,7 +516,7 @@ func (c *Core) rosFlush(now time.Time) {
 			// At most one line each minute: on LTE, the delay jumps often.
 			if s.heldLoggedAt.IsZero() || now.Sub(s.heldLoggedAt) >= time.Minute {
 				c.logger.Infof("[%s] routeros: [%s] held %d decrease(s): bufferbloat at peak load %.0f%% < down_min_load_pct %.0f%%; last: %s",
-					c.name, dir, s.heldSinceLog, 100*s.peakLoad(i), 100*s.downMinLoad, s.why[i].describe(c, dir, a, floorStep(r, step)))
+					c.name, dir, s.heldSinceLog, 100*s.peakLoad(i), 100*s.downMinLoad, s.why[i].describe(c, dir, a, floorStep(r, step), now))
 				s.heldLoggedAt = now
 				s.heldSinceLog = 0
 			}
@@ -493,20 +550,35 @@ func (c *Core) rosFlush(now time.Time) {
 				q = max(q, ceilStep(float64(a), step)-step, dc.BaseRateKbps)
 				s.why[i].lowLoadFor = low
 			}
+			if s.downMaxSteps[i] > 0 && s.why[i].bbDecreases > 0 && a <= maxQ {
+				// At most down_max_steps below the limit in one write: the
+				// new rate comes from the achieved rate, and at the start
+				// of a load (the rate still increases) it is far below the
+				// capacity. A next decrease needs a new detection (after
+				// the refractory period).
+				if floor := max(ceilStep(float64(a), step)-s.downMaxSteps[i]*step, minQ); q < floor {
+					s.why[i].cappedFrom = q
+					q = floor
+				}
+			}
 			target[i] = q
 			down[i] = true
 		case upQ <= maxQ:
 			highLoad := ds.loadPercent >= c.cfg.HighLoadThr
-			if r >= float64(upQ) && (highLoad || !s.upOnlyHighLoad) && now.Sub(s.lastChange[i]) >= s.upInterval {
-				if s.minHigh > 0 && a <= dc.BaseRateKbps && upQ > dc.BaseRateKbps {
+			// No step up with bufferbloat in the delay window now: R can
+			// stay one step above A from before (it is not decreased in
+			// the refractory period of the bufferbloat).
+			bb := ds.delayWindowCount >= c.cfg.BufferbloatDetectionThr
+			if r >= float64(upQ) && (highLoad || !s.upOnlyHighLoad) && !bb && now.Sub(s.lastChange[i]) >= s.upInterval[i] {
+				if s.minHigh[i] > 0 && a <= dc.BaseRateKbps && upQ > dc.BaseRateKbps {
 					// The first step above the base rate: only after
 					// above_base_min_high_s of high load without a break.
-					if high := s.high[i].length(now); high < s.minHigh {
+					if high := s.high[i].length(now); high < s.minHigh[i] {
 						if !s.upHeld[i] {
 							s.upHeld[i] = true
 							s.minHighHeld++
 							c.logger.Infof("[%s] routeros: [%s] up held: high load %.0fs of above_base_min_high_s %.0fs",
-								c.name, dir, high.Seconds(), s.minHigh.Seconds())
+								c.name, dir, high.Seconds(), s.minHigh[i].Seconds())
 						}
 						continue
 					}
@@ -525,13 +597,19 @@ func (c *Core) rosFlush(now time.Time) {
 			}
 		}
 	}
+	writeWait := !s.lastWrite.IsZero() && now.Sub(s.lastWrite) < s.minWriteInterval
+	for _, dir := range Directions() {
+		i := dirIdx(dir)
+		upNow := up[i] && !rec[i] && target[i] > c.link.DirConfig(dir).BaseRateKbps
+		s.noteUpBlock(c, dir, now, upNow, writeWait)
+	}
 	if target == s.applied {
 		if restore && c.state != StateIdle {
 			s.idlePending = false
 		}
 		return
 	}
-	if !s.lastWrite.IsZero() && now.Sub(s.lastWrite) < s.minWriteInterval {
+	if writeWait {
 		return // a later event writes
 	}
 	la, ok := c.act.(LimitActuator)
@@ -560,13 +638,23 @@ func (c *Core) rosFlush(now time.Time) {
 		if target[i] == s.applied[i] {
 			continue
 		}
-		c.logger.Infof("[%s] routeros: [%s] %s", c.name, dir, s.why[i].describe(c, dir, s.applied[i], target[i]))
-		s.why[i] = rosWhy{}
+		c.logger.Infof("[%s] routeros: [%s] %s", c.name, dir, s.why[i].describe(c, dir, s.applied[i], target[i], now))
 		if down[i] {
 			s.downWrites++
+			switch {
+			case s.why[i].bbDecreases > 0:
+				s.downBBWrites++
+				s.cuts[i].add((s.applied[i]-target[i])/s.step[i], s.why[i].cappedFrom > 0)
+			case s.why[i].decays > 0:
+				s.decayWrites++
+			}
 		}
+		s.why[i] = rosWhy{}
 		if up[i] {
 			s.upWrites++
+			if target[i] > c.link.DirConfig(dir).BaseRateKbps {
+				s.ep[i].stepped = true
+			}
 		}
 		if rec[i] {
 			s.recoverWrites++

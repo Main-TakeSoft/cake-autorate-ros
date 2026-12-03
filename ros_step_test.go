@@ -429,7 +429,7 @@ func TestROS_WhyBufferbloat(t *testing.T) {
 	// The causes are cleared after the write; check the text before.
 	w := rosWhy{bbDecreases: 1, windowCount: 4, maxDeltaUs: 48000, thrUs: 30000, maxDeltaRefl: "1.1.1.1",
 		maxDeltaRTT: 90 * time.Millisecond, owdPings: 1, overThr: map[string]int{"1.1.1.1": 1}}
-	got := w.describe(c, DL, 200000, 140000)
+	got := w.describe(c, DL, 200000, 140000, time.Time{})
 	for _, want := range []string{"bufferbloat", "1 decreases", "max delta 48.0 ms > thr 30.0 ms", "1.1.1.1×1", "OWD 1"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("describe = %q, no %q", got, want)

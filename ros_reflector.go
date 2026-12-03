@@ -42,6 +42,9 @@ type rosReflectorGuard struct {
 	linkLoss    bool
 	replaced    int
 	held        int // health checks with a candidate that the limits held
+	// lossEpisodes: the starts of a loss on the link (most of the active
+	// reflectors miss replies in the same window).
+	lossEpisodes int
 }
 
 func newROSReflectorGuard(r *RouterOSConfig) *rosReflectorGuard {
@@ -123,6 +126,9 @@ func (g *rosReflectorGuard) plan(missed []int, window, thr int, now time.Time) r
 	cand, linkLoss := rosReplaceCandidates(missed, window, thr)
 	p := rosReplacePlan{linkLoss: linkLoss, lossStarted: linkLoss && !g.linkLoss, postpone: -1}
 	g.linkLoss = linkLoss
+	if p.lossStarted {
+		g.lossEpisodes++
+	}
 	for _, m := range missed {
 		if m >= thr {
 			p.bad++

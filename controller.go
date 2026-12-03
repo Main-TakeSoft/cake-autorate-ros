@@ -172,6 +172,9 @@ func (c *LinkController) loop(ctx context.Context, healthC, statusC <-chan time.
 
 		case <-statusC:
 			c.publishStatus()
+
+		case now := <-c.rosStatsC(): // ROS: ros_link.go
+			c.logger.Infof("%s", c.core.Core().ROSStatsLine(c.ros.reflGuard, now))
 		case cmd := <-c.ctrlCh:
 			cmd.err = cmd.fn(time.Now())
 			close(cmd.done)

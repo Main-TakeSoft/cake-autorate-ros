@@ -30,12 +30,16 @@ type Logger struct {
 	mu       sync.Mutex
 	debugOn  atomic.Bool // lock-free check for debug fast path
 	file     *os.File
+	path     string
+	stderr   io.Writer
 	logger   *log.Logger
 	maxBytes int64
 }
 
 // NewLogger creates a new Logger. If filePath is non-empty, logs are also
-// written to that file. maxSizeKB controls log file rotation (0 = no limit).
+// written to that file. maxSizeKB controls log file rotation (0 = no limit):
+// at this size the file becomes filePath.1 (an older .1 is lost) and a new
+// file starts. Thus the log takes up to two times maxSizeKB.
 func NewLogger(debug bool, filePath string, maxSizeKB int) (*Logger, error) {
 	return newLogger(debug, filePath, maxSizeKB, os.Stderr)
 }
@@ -50,6 +54,8 @@ func NewDiscardLogger() *Logger {
 func newLogger(debug bool, filePath string, maxSizeKB int, stderr io.Writer) (*Logger, error) {
 	l := &Logger{
 		maxBytes: int64(maxSizeKB) * 1024,
+		path:     filePath,
+		stderr:   stderr,
 	}
 	l.debugOn.Store(debug)
 
@@ -118,14 +124,29 @@ func (l *Logger) maybeRotate() {
 		return
 	}
 
-	// Rotate: truncate the file
-	if err := l.file.Truncate(0); err != nil {
-		fmt.Fprintf(os.Stderr, "[ERROR] log rotation truncate failed: %v\n", err)
+	// Rotate: the file becomes path.1, a new file starts. If the rename
+	// fails, truncate the file (the old behavior).
+	size := info.Size()
+	l.file.Close()
+	l.file = nil
+	flags := os.O_CREATE | os.O_WRONLY | os.O_APPEND
+	renamed := true
+	if err := os.Rename(l.path, l.path+".1"); err != nil {
+		fmt.Fprintf(l.stderr, "[ERROR] log rotation rename failed: %v\n", err)
+		flags |= os.O_TRUNC
+		renamed = false
+	}
+	f, err := os.OpenFile(l.path, flags, 0644)
+	if err != nil {
+		fmt.Fprintf(l.stderr, "[ERROR] log rotation: opening the log file failed: %v\n", err)
+		l.logger.SetOutput(l.stderr)
 		return
 	}
-	if _, err := l.file.Seek(0, 0); err != nil {
-		fmt.Fprintf(os.Stderr, "[ERROR] log rotation seek failed: %v\n", err)
-		return
+	l.file = f
+	l.logger.SetOutput(io.MultiWriter(l.stderr, f))
+	if renamed {
+		l.logger.Printf("[INFO] log file rotated: %d KB of the last log in %s.1", size/1024, l.path)
+	} else {
+		l.logger.Printf("[INFO] log file truncated (exceeded %d KB)", l.maxBytes/1024)
 	}
-	l.logger.Printf("[INFO] log file rotated (exceeded %d KB)", l.maxBytes/1024)
 }

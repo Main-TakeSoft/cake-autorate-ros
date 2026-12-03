@@ -156,11 +156,11 @@ func TestROS_IdleRestoresBase(t *testing.T) {
 	}
 
 	w := rosWhy{idle: true}
-	if got := w.describe(c, DL, 100000, 200000); !strings.Contains(got, "idle: restore base 200000 kbps") {
+	if got := w.describe(c, DL, 100000, 200000, time.Time{}); !strings.Contains(got, "idle: restore base 200000 kbps") {
 		t.Fatalf("describe = %q", got)
 	}
 	w = rosWhy{recover: true}
-	if got := w.describe(c, DL, 80000, 100000); !strings.Contains(got, "up: recover to base 200000 kbps (1 step") {
+	if got := w.describe(c, DL, 80000, 100000, time.Time{}); !strings.Contains(got, "up: recover to base 200000 kbps (1 step") {
 		t.Fatalf("describe = %q", got)
 	}
 }

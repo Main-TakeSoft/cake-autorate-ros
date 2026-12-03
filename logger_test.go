@@ -130,6 +130,18 @@ func TestLogger_Rotation(t *testing.T) {
 	if info.Size() > 2048 {
 		t.Errorf("log file should have been rotated (size=%d, expected <2048)", info.Size())
 	}
+	// The last log before the rotation is in path.1.
+	old, err := os.ReadFile(path + ".1")
+	if err != nil {
+		t.Fatalf("no rotated file: %v", err)
+	}
+	if len(old) < 1024 || !strings.Contains(string(old), "log line number") {
+		t.Errorf("rotated file has %d bytes, want the old log (>= 1 KB)", len(old))
+	}
+	cur, _ := os.ReadFile(path)
+	if !strings.Contains(string(cur), "test.log.1") {
+		t.Errorf("current file lacks the rotation note:\n%s", cur)
+	}
 }
 
 func TestLogger_NoRotationWhenDisabled(t *testing.T) {

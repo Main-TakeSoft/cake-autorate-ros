@@ -32,7 +32,7 @@ func TestROS_RecoverFull(t *testing.T) {
 		t.Fatalf("recoverFullWrites %d recoverWrites %d, want 1/2", c.ros.recoverFullWrites, c.ros.recoverWrites)
 	}
 	w := rosWhy{recover: true, recoverFull: 90 * time.Second}
-	if got := w.describe(c, DL, 100000, 200000); !strings.Contains(got, "up: recover to base (full, 90s low load)") {
+	if got := w.describe(c, DL, 100000, 200000, time.Time{}); !strings.Contains(got, "up: recover to base (full, 90s low load)") {
 		t.Fatalf("describe = %q", got)
 	}
 }

@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: GPL-2.0
+
+package main
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+)
+
+// An episode of high load below the base rate: the steps go only to the
+// base rate (one each up_interval_s), the episode is blocked by below_base.
+func TestROS_Blocked_BelowBase(t *testing.T) {
+	c, act, t0, buf := newBaseCore(t)
+	c.ROSSync(true, 160000, 30000, false, t0)
+	c.dl.shaperRateKbps = 200000
+	// 20 s of high load from 10 s: up_interval_s (45 s) since the sync.
+	highLoad(c, t0, 10*time.Second, 30*time.Second, 150000)
+	lowLoad(c, t0, 30*time.Second, 34*time.Second, 5000, 1000)
+	if len(act.writes) != 0 {
+		t.Fatalf("writes %v", act.writes)
+	}
+	if got := c.ros.blocked[0][rosBlockBelowBase]; got != 1 {
+		t.Fatalf("blocked %v, want 1 below_base", c.ros.blocked[0])
+	}
+	if !strings.Contains(buf.String(), "[dl] high load 20s (>= 15s) without a step above base 200000 kbps: below_base (limit 160000 kbps; below_base 100%)") {
+		t.Fatalf("log:\n%s", buf.String())
+	}
+}
+
+// At the base rate, the rate of the algorithm below the next step: blocked
+// by rate. A short episode (below blockMin) is not counted.
+func TestROS_Blocked_RateAndShort(t *testing.T) {
+	c, act, t0, _ := newBaseCore(t)
+	c.dl.shaperRateKbps = 210000 // below the next step (220000)
+	highLoad(c, t0, 50*time.Second, 54*time.Second, 190000)
+	lowLoad(c, t0, 54*time.Second, 58*time.Second, 5000, 1000)
+	if c.ros.blocked[0] != [rosBlockCauses]int{} {
+		t.Fatalf("blocked %v after 4 s, want none", c.ros.blocked[0])
+	}
+	highLoad(c, t0, 60*time.Second, 80*time.Second, 190000)
+	lowLoad(c, t0, 80*time.Second, 84*time.Second, 5000, 1000)
+	if len(act.writes) != 0 || c.ros.blocked[0][rosBlockRate] != 1 {
+		t.Fatalf("writes %v blocked %v, want rate 1", act.writes, c.ros.blocked[0])
+	}
+}
+
+// An episode with a step above the base rate is not blocked.
+func TestROS_Blocked_NotWhenStepped(t *testing.T) {
+	c, act, t0, _ := newBaseCore(t)
+	highLoad(c, t0, 46*time.Second, 70*time.Second, 190000)
+	lowLoad(c, t0, 70*time.Second, 74*time.Second, 5000, 1000)
+	if len(act.writes) != 1 {
+		t.Fatalf("writes %v, want one step", act.writes)
+	}
+	if c.ros.blocked[0] != [rosBlockCauses]int{} {
+		t.Fatalf("blocked %v, want none", c.ros.blocked[0])
+	}
+}
+
+// No step up while the delay window has bufferbloat; the episode is
+// blocked by bufferbloat.
+func TestROS_NoUpWithBufferbloatInWindow(t *testing.T) {
+	c, act, t0, _ := newBaseCore(t)
+	c.dl.delayWindowCount = c.cfg.BufferbloatDetectionThr
+	highLoad(c, t0, 46*time.Second, 70*time.Second, 190000)
+	if len(act.writes) != 0 {
+		t.Fatalf("writes %v with bufferbloat in the window", act.writes)
+	}
+	lowLoad(c, t0, 70*time.Second, 74*time.Second, 5000, 1000)
+	if c.ros.blocked[0][rosBlockBufferbloat] != 1 {
+		t.Fatalf("blocked %v, want bufferbloat 1", c.ros.blocked[0])
+	}
+	c.dl.delayWindowCount = 0
+	highLoad(c, t0, 74*time.Second, 90*time.Second, 190000)
+	if len(act.writes) != 1 {
+		t.Fatalf("writes %v without bufferbloat, want one step", act.writes)
+	}
+}
+
+// The stats line: the counts of the period, then a new period.
+func TestROS_StatsLine(t *testing.T) {
+	c, _, t0, _ := newBaseCore(t)
+	highLoad(c, t0, 46*time.Second, 62*time.Second, 190000) // one step up
+	for i := 0; i < 10; i++ {
+		c.HandlePing(PingResult{Reflector: "1.1.1.1", Timeout: i < 2, RTT: 20 * time.Millisecond, Timestamp: t0.Add(62*time.Second + time.Duration(i)*100*time.Millisecond)})
+	}
+	g := &rosReflectorGuard{replaced: 3, held: 1, lossEpisodes: 2}
+	line := c.ROSStatsLine(g, t0.Add(15*time.Minute))
+	for _, want := range []string{
+		"stats since start: limit 220000/30000 kbps (dl/ul), RUNNING, gate open",
+		"writes 1;", "up high 1, recover 0, full 0", "held bb 0, decay 0, up 1",
+		"blocked 0;", "reflectors replaced 3, postponed 1, link loss 2", "pings 10, missed 2 (20.0%)",
+	} {
+		if !strings.Contains(line, want) {
+			t.Errorf("stats line %q, no %q", line, want)
+		}
+	}
+	line = c.ROSStatsLine(g, t0.Add(30*time.Minute))
+	for _, want := range []string{"stats 15m:", "writes 0;", "up high 0,", "reflectors replaced 0, postponed 0, link loss 0", "pings 0, missed 0;"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("second stats line %q, no %q", line, want)
+		}
+	}
+}
+
+// With the stats line, RUNNING <-> IDLE goes to the debug log and is
+// counted.
+func TestROS_QuietTransitions(t *testing.T) {
+	c, _, t0, buf := newBaseCore(t)
+	c.cfg.EnableSleepFunction = true
+	lowLoad(c, t0, time.Second, time.Duration(c.cfg.SustainedIdleSleepThrS+3)*time.Second, 0, 0)
+	if c.State() != StateIdle {
+		t.Fatalf("state %s, want IDLE", c.State())
+	}
+	if strings.Contains(buf.String(), "state: RUNNING -> IDLE") {
+		t.Fatalf("transition in the INFO log:\n%s", buf.String())
+	}
+	if c.ros.toIdle != 1 {
+		t.Fatalf("toIdle %d, want 1", c.ros.toIdle)
+	}
+	c.ros.quiet = false
+	c.HandleRate(RateStats{DlRateKbps: 50000, UlRateKbps: 1000, Timestamp: t0.Add(time.Hour)})
+	if !strings.Contains(buf.String(), "state: IDLE -> RUNNING") || c.ros.toRunning != 1 {
+		t.Fatalf("toRunning %d, log:\n%s", c.ros.toRunning, buf.String())
+	}
+}
+
+// "N of M active reflectors": M is the pinger count, not the reflectors
+// with a baseline.
+func TestROS_DescribeActiveReflectors(t *testing.T) {
+	c, _, t0 := newROSTestCore(t)
+	for _, r := range []string{"a", "b", "c", "d", "e", "f", "g", "h", "i"} {
+		c.reflectors[r] = &reflectorDelay{}
+	}
+	w := rosWhy{decays: 1, maxDeltaUs: 50000, thrUs: 40000, maxDeltaRefl: "a", overThr: map[string]int{"a": 1}}
+	got := w.describe(c, DL, 220000, 200000, t0.Add(30*time.Second))
+	want := fmt.Sprintf("of %d active reflectors", c.activeReflectors())
+	if !strings.Contains(got, want) || !strings.Contains(got, "since the last change (30s)") {
+		t.Fatalf("describe = %q, want %q", got, want)
+	}
+}
+
+func TestROSConfig_StatsInterval(t *testing.T) {
+	cfg := rosTestConfig()
+	if got := cfg.RouterOS.statsInterval(); got != 15*time.Minute {
+		t.Fatalf("default %v, want 15m", got)
+	}
+	for _, v := range []float64{-1, 0.5} {
+		cfg := rosTestConfig()
+		cfg.RouterOS.StatsIntervalMin = &v
+		if err := cfg.RouterOS.validate(cfg); err == nil {
+			t.Errorf("stats_interval_min %g accepted", v)
+		}
+	}
+	zero := 0.0
+	cfg.RouterOS.StatsIntervalMin = &zero
+	if err := cfg.RouterOS.validate(cfg); err != nil {
+		t.Fatalf("0 (off): %v", err)
+	}
+}
+
+// down_max_steps: bufferbloat at the start of a load (achieved 100M, load
+// 50%) wants 200M -> 80M; the write goes 2 steps down, the next cut needs a
+// new decrease of the rate.
+func TestROS_DownMaxSteps(t *testing.T) {
+	for _, tc := range []struct {
+		maxSteps int
+		want     int
+	}{{0, 80000}, {2, 160000}, {1, 180000}} {
+		c, act, t0, buf := newBaseCore(t)
+		c.ros.downMaxSteps = [2]int{tc.maxSteps, tc.maxSteps}
+		ts := t0.Add(10 * time.Second)
+		c.dl.shaperRateKbps = 75000 // achieved 100M x 0.75
+		c.dl.lastBBTime = ts
+		c.dl.delayWindowCount = 3
+		c.rosAfterPing(PingResult{Reflector: "1.1.1.1", RTT: 90 * time.Millisecond, Timestamp: ts})
+		if len(act.writes) != 1 || act.writes[0][0] != tc.want {
+			t.Fatalf("down_max_steps %d: writes %v, want dl %d", tc.maxSteps, act.writes, tc.want)
+		}
+		if tc.maxSteps > 0 {
+			if !strings.Contains(buf.String(), "down_max_steps") || c.ros.cuts[0] != (rosCuts{n: 1, steps: tc.maxSteps, maxSteps: tc.maxSteps, capped: 1}) {
+				t.Fatalf("cuts %+v, log:\n%s", c.ros.cuts[0], buf.String())
+			}
+			// R follows the limit; without a new decrease, no next cut.
+			if c.dl.shaperRateKbps != float64(tc.want) {
+				t.Fatalf("rate %.0f, want %d", c.dl.shaperRateKbps, tc.want)
+			}
+			c.rosAfterPing(PingResult{Reflector: "1.1.1.1", RTT: 20 * time.Millisecond, Timestamp: ts.Add(3 * time.Second)})
+			if len(act.writes) != 1 {
+				t.Fatalf("writes %v without a new detection", act.writes)
+			}
+			// A new detection: the next cut, again at most N steps.
+			ts2 := ts.Add(4 * time.Second)
+			c.dl.shaperRateKbps = 75000
+			c.dl.lastBBTime = ts2
+			c.rosAfterPing(PingResult{Reflector: "1.1.1.1", RTT: 90 * time.Millisecond, Timestamp: ts2})
+			if len(act.writes) != 2 || act.writes[1][0] != tc.want-tc.maxSteps*20000 {
+				t.Fatalf("writes %v, want a second cut of %d steps", act.writes, tc.maxSteps)
+			}
+		}
+	}
+}
+
+// down_max_steps_ul: in steps of the upload (5M), default down_max_steps.
+func TestROS_DownMaxStepsUl(t *testing.T) {
+	cfg := rosTestConfig()
+	cfg.RouterOS.DownMaxSteps = 2
+	if got := cfg.RouterOS.downMaxStepsUl(); got != 2 {
+		t.Fatalf("default %d, want 2", got)
+	}
+	one := 1
+	cfg.RouterOS.DownMaxStepsUl = &one
+	act := &limitActuator{}
+	c := NewCore(&cfg.Links[0], cfg, defaultMTU, defaultMTU, act, testLogger(t))
+	c.EnableROS(cfg.RouterOS)
+	t0 := time.Unix(1000, 0)
+	c.Start(t0)
+	c.ROSSync(true, 200000, 40000, false, t0)
+	ts := t0.Add(10 * time.Second)
+	c.ul.shaperRateKbps = 20000
+	c.ul.lastBBTime = ts
+	c.ul.delayWindowCount = 3
+	c.rosAfterPing(PingResult{Reflector: "1.1.1.1", RTT: 90 * time.Millisecond, Timestamp: ts})
+	if len(act.writes) != 1 || act.writes[0] != [2]int{200000, 35000} {
+		t.Fatalf("writes %v, want [[200000 35000]] (1 step of 5M)", act.writes)
+	}
+	neg := -1
+	cfg.RouterOS.DownMaxStepsUl = &neg
+	if err := cfg.RouterOS.validate(cfg); err == nil {
+		t.Fatal("down_max_steps_ul -1 accepted")
+	}
+}

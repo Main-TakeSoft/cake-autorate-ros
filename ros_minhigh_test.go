@@ -120,7 +120,7 @@ func TestROS_MinHigh_Upload(t *testing.T) {
 // (e) 0: off, the step at once (as before).
 func TestROS_MinHigh_Off(t *testing.T) {
 	c, act, t0, _ := newBaseCore(t)
-	c.ros.minHigh = 0
+	c.ros.minHigh = [2]time.Duration{}
 	highLoad(c, t0, 46*time.Second, 47*time.Second, 190000)
 	if len(act.writes) != 1 || act.writes[0] != [2]int{220000, 30000} || c.ros.minHighHeld != 0 {
 		t.Fatalf("writes %v minHighHeld %d, want [[220000 30000]] at once", act.writes, c.ros.minHighHeld)
@@ -187,7 +187,7 @@ func TestROS_MinHigh_Durations(t *testing.T) {
 	for _, minHigh := range []time.Duration{5 * time.Second, 10 * time.Second, 15 * time.Second} {
 		for _, dips := range []bool{false, true} {
 			c, act, t0, _ := newBaseCore(t)
-			c.ros.minHigh = minHigh
+			c.ros.minHigh = [2]time.Duration{minHigh, minHigh}
 			start := 46 * time.Second
 			for d := start; d < start+20*time.Second && len(act.writes) == 0; d += 500 * time.Millisecond {
 				dl := 190000.0 // 95 % of 200000
@@ -263,5 +263,48 @@ func TestReplayEpisodes(t *testing.T) {
 	}
 	if e.strictN != [5]int{1, 2, 0, 0, 0} {
 		t.Fatalf("strict %v, want [1 2 0 0 0]", e.strictN)
+	}
+}
+
+// ul_above_base_min_high_s 2 and ul_up_interval_s 10: the upload goes above
+// the base rate in the upload phase of a speed test; the download keeps
+// above_base_min_high_s and up_interval_s.
+func TestROS_ULKeys(t *testing.T) {
+	cfg := rosTestConfig()
+	two, ten := 2.0, 10.0
+	cfg.RouterOS.UlAboveBaseMinHighS, cfg.RouterOS.UlUpIntervalS = &two, &ten
+	if err := cfg.RouterOS.validate(cfg); err != nil {
+		t.Fatal(err)
+	}
+	act := &limitActuator{}
+	c := NewCore(&cfg.Links[0], cfg, defaultMTU, defaultMTU, act, testLogger(t))
+	c.EnableROS(cfg.RouterOS)
+	t0 := time.Unix(1000, 0)
+	c.Start(t0)
+	c.ROSSync(true, 200000, 30000, false, t0)
+	if c.ros.minHigh != [2]time.Duration{15 * time.Second, 2 * time.Second} || c.ros.upInterval != [2]time.Duration{45 * time.Second, 10 * time.Second} {
+		t.Fatalf("minHigh %v upInterval %v", c.ros.minHigh, c.ros.upInterval)
+	}
+	// 13 s of high upload load from 10 s (10 s after the sync).
+	for d := 10 * time.Second; d < 23*time.Second; d += 500 * time.Millisecond {
+		c.ul.shaperRateKbps = 50000 // the algorithm wants up
+		c.HandleRate(RateStats{DlRateKbps: 5000, UlRateKbps: float64(c.ros.applied[1]) * 0.95, Timestamp: t0.Add(d)})
+	}
+	want := [][2]int{{200000, 35000}, {200000, 40000}}
+	if len(act.writes) != 2 || act.writes[0] != want[0] || act.writes[1] != want[1] {
+		t.Fatalf("writes %v, want %v", act.writes, want)
+	}
+	if d := c.ros.lastChange[1].Sub(t0); d != 22*time.Second {
+		t.Fatalf("second step at %v, want 22 s (12 s + ul_up_interval_s)", d)
+	}
+	// Defaults: the keys of both directions.
+	def := rosTestConfig()
+	if def.RouterOS.ulAboveBaseMinHigh() != def.RouterOS.aboveBaseMinHigh() || def.RouterOS.ulUpInterval() != secondsDur(def.RouterOS.UpIntervalS) {
+		t.Fatal("UL defaults differ from the general keys")
+	}
+	low := 1.0
+	def.RouterOS.UlUpIntervalS = &low
+	if err := def.RouterOS.validate(def); err == nil {
+		t.Fatal("ul_up_interval_s < min_write_interval_s accepted")
 	}
 }
