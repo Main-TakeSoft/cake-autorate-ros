@@ -35,11 +35,14 @@ type RouterOSConfig struct {
 	// Interface is the RouterOS interface of the link: rx-byte is the
 	// download, tx-byte the upload.
 	Interface string `yaml:"interface" json:"interface"`
-	// CountersSource is the source of the throughput: "interface" (rx-byte
-	// and tx-byte of Interface; rx counts the download before the queue)
-	// or "queue" (the bytes of the simple queue Queue: the traffic after
-	// the queue, as upstream measures on the interface with CAKE).
-	// Default: interface.
+	// CountersSource is the source of the throughput: "monitor" (the
+	// stream of /interface/monitor-traffic of Interface, one rate each
+	// second), "interface" (rx-byte and tx-byte of Interface, each
+	// counters_interval_ms over counters_window_ms) or "queue" (the bytes
+	// of the simple queue Queue). On 03.12 the counters of RouterOS grew
+	// in portions and the samples were up to ~2 times the rate of
+	// monitor-traffic (= the speed test); the queue counters went back to
+	// 0 often. Default: monitor.
 	CountersSource string `yaml:"counters_source" json:"counters_source,omitempty"`
 	// CountersWindowMs: the throughput is the change of the counters over
 	// the last this many ms (a sliding window over the reads), not over
@@ -47,7 +50,10 @@ type RouterOSConfig struct {
 	// difference of 500 ms jumped to ~2 times the rate. Default: 1500. Not
 	// longer than counters_interval_ms: one difference (as before).
 	CountersWindowMs int `yaml:"counters_window_ms" json:"counters_window_ms,omitempty"`
-	// CountersIntervalMs is the interval of the counter reads.
+	// CountersIntervalMs is the interval of the counter reads (sources
+	// interface and queue). With monitor it has no effect (the stream gives
+	// one rate each second; the gate goes by gate_interval_s), and it is
+	// still accepted.
 	CountersIntervalMs int `yaml:"counters_interval_ms" json:"counters_interval_ms"`
 	// MTUs for the serialization delay compensation (no sysfs here).
 	MTUDl int `yaml:"mtu_dl" json:"mtu_dl"`
@@ -185,7 +191,7 @@ func (r *RouterOSConfig) applyDefaults() {
 		r.Interface = "ether1"
 	}
 	if r.CountersSource == "" {
-		r.CountersSource = rosCountersInterface
+		r.CountersSource = rosCountersMonitor
 	}
 	if r.CountersWindowMs == 0 {
 		r.CountersWindowMs = defaultCountersWindowMs
@@ -272,8 +278,8 @@ func (r *RouterOSConfig) validate(c *Config) error {
 	if r.User == "" {
 		return fmt.Errorf("routeros: user must be set")
 	}
-	if r.CountersSource != rosCountersInterface && r.CountersSource != rosCountersQueue {
-		return fmt.Errorf("routeros: counters_source must be %q or %q", rosCountersInterface, rosCountersQueue)
+	if r.CountersSource != rosCountersInterface && r.CountersSource != rosCountersQueue && r.CountersSource != rosCountersMonitor {
+		return fmt.Errorf("routeros: counters_source must be %q, %q or %q", rosCountersMonitor, rosCountersInterface, rosCountersQueue)
 	}
 	if r.CountersWindowMs < 0 || r.CountersWindowMs > 10000 {
 		return fmt.Errorf("routeros: counters_window_ms must be 0 to 10000")
@@ -404,6 +410,7 @@ func (r *RouterOSConfig) aboveBaseHold() time.Duration {
 const (
 	rosCountersInterface = "interface"
 	rosCountersQueue     = "queue"
+	rosCountersMonitor   = "monitor"
 )
 
 // Defaults of the keys that an old recording does not have.
@@ -543,7 +550,7 @@ func printROSDefaults() {
 	fmt.Printf("#   timeout_ms: %d\n", r.TimeoutMs)
 	fmt.Printf("#   queue: %s\n", r.Queue)
 	fmt.Printf("#   interface: %s\n", r.Interface)
-	fmt.Printf("#   counters_source: %s  # interface (rx/tx-byte of interface) or queue (bytes of the simple queue)\n", r.CountersSource)
+	fmt.Printf("#   counters_source: %s  # monitor (monitor-traffic of interface), interface (rx/tx-byte) or queue (bytes of the simple queue)\n", r.CountersSource)
 	fmt.Printf("#   counters_interval_ms: %d\n", r.CountersIntervalMs)
 	fmt.Printf("#   counters_window_ms: %d  # throughput over this window of the reads; <= counters_interval_ms: one difference\n", r.CountersWindowMs)
 	fmt.Printf("#   mtu_dl: %d\n", r.MTUDl)

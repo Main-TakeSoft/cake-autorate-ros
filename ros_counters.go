@@ -132,8 +132,10 @@ type rosCounterSample struct {
 
 func rosReadCounterSample(api rosAPI, iface, queue string, now func() time.Time) (rosCounterSample, error) {
 	var s rosCounterSample
-	s.at = now()
+	t0 := now()
 	res, err := api.Run("/interface/print", "?name="+iface, "=.proplist=rx-byte,tx-byte,fp-rx-byte,fp-tx-byte")
+	// The time of the counters: the middle of the request.
+	s.at = t0.Add(now().Sub(t0) / 2)
 	if err != nil {
 		return s, err
 	}

@@ -50,10 +50,11 @@ routeros:
   mtu_dl: 1500
   mtu_ul: 1500
 
-  # Źródło przepustowości: interface (rx/tx-byte interfejsu; rx liczy DL przed
-  # kolejką) albo queue (bajty simple queue - ruch za kolejką). Najpierw
-  # porównaj: cake-autorate-ros counters -s 30 (w trakcie speedtestu).
-  counters_source: interface
+  # Źródło przepustowości: monitor (strumień monitor-traffic interfejsu, co 1 s;
+  # domyślnie), interface (rx/tx-byte - RouterOS podnosi je porcjami, próbki
+  # skakały do ~2x) albo queue (bajty simple queue - zerowane przy zapisach).
+  # Porównanie: cake-autorate-ros counters -s 30 (w trakcie speedtestu).
+  counters_source: monitor
   # Przepustowość z przesuwnego okna tylu ms (liczniki RouterOS rosną porcjami;
   # jedna różnica 500 ms skakała ~2x). <= counters_interval_ms: jedna różnica.
   counters_window_ms: 1500

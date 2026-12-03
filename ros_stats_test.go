@@ -310,3 +310,29 @@ func TestROSLink_WriteRetry(t *testing.T) {
 		t.Fatal("two EOFs: no error")
 	}
 }
+
+// The time of the stepper does not go back: a write from an event with an
+// older time (a slow read of the counters) does not open min_write_interval_s
+// for the next event (03.12 23:02: two writes in 150 ms).
+func TestROS_ClockMonotonic(t *testing.T) {
+	c, act, t0, _ := newBaseCore(t)
+	c.dl.shaperRateKbps = 200000
+	c.rosFlush(t0.Add(10 * time.Second)) // a ping: no change
+	c.dl.shaperRateKbps = 150000         // bufferbloat on a late sample
+	c.dl.lastBBTime = t0.Add(8 * time.Second)
+	c.ros.why[0].bbDecreases = 1
+	c.rosFlush(t0.Add(8 * time.Second))
+	if len(act.writes) != 1 || c.ros.lastWrite != t0.Add(10*time.Second) {
+		t.Fatalf("writes %v lastWrite %v, want one write at 10 s", act.writes, c.ros.lastWrite.Sub(t0))
+	}
+	c.dl.shaperRateKbps = 100000
+	c.ros.why[0].bbDecreases = 1
+	c.rosFlush(t0.Add(10200 * time.Millisecond))
+	if len(act.writes) != 1 {
+		t.Fatalf("writes %v 0.2 s after the write", act.writes)
+	}
+	c.rosFlush(t0.Add(12 * time.Second))
+	if len(act.writes) != 2 {
+		t.Fatalf("writes %v after min_write_interval_s", act.writes)
+	}
+}

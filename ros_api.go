@@ -8,6 +8,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -195,6 +196,59 @@ func rosReadQueueBytes(api rosAPI, queue string) (dl, ul int64, err error) {
 	}
 	return dl, ul, nil
 }
+
+// rosMonitorTraffic streams /interface/monitor-traffic of iface (without
+// once: one reply each second) on its own connection and calls on with the
+// rates in bits per second. It returns at an error, at the end of the
+// stream or without a reply in rosMonitorSilence (nil at the end of ctx).
+func rosMonitorTraffic(ctx context.Context, cfg *RouterOSConfig, iface string, logger *Logger, on func(rxBps, txBps int64)) error {
+	c := newROSConn(cfg, "monitor", logger)
+	if err := c.connect(); err != nil {
+		return fmt.Errorf("connecting to %s: %w", c.addr, err)
+	}
+	defer c.Close()
+	// No deadline for the stream: the silence timer below ends it.
+	_ = c.conn.SetDeadline(time.Time{})
+	ctx2, cancel := context.WithCancel(ctx)
+	defer cancel()
+	errC := c.client.AsyncContext(ctx2)
+	l, err := c.client.ListenArgsContext(ctx2, []string{"/interface/monitor-traffic", "=interface=" + iface})
+	if err != nil {
+		return err
+	}
+	silence := time.NewTimer(rosMonitorSilence)
+	defer silence.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case err := <-errC:
+			if err == nil {
+				err = errors.New("connection closed")
+			}
+			return err
+		case sen, ok := <-l.Chan():
+			if !ok {
+				if l.Done != nil {
+					return fmt.Errorf("the stream ended: %s", l.Done)
+				}
+				return errors.New("the stream ended")
+			}
+			rx, err1 := parseRate(sen.Map["rx-bits-per-second"])
+			tx, err2 := parseRate(sen.Map["tx-bits-per-second"])
+			if err1 != nil || err2 != nil {
+				return fmt.Errorf("bad reply %v", sen.Map)
+			}
+			on(rx, tx)
+			silence.Reset(rosMonitorSilence)
+		case <-silence.C:
+			return fmt.Errorf("no reply in %v", rosMonitorSilence)
+		}
+	}
+}
+
+// rosMonitorSilence ends a stream of monitor-traffic without a reply.
+const rosMonitorSilence = 5 * time.Second
 
 // rosActiveInterface returns the interface of the active default route
 // (empty if there is no active default route).

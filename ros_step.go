@@ -117,6 +117,8 @@ type rosState struct {
 	// decayHeld: the decay of the direction is held now (one log line and
 	// one count for each episode, until the next change).
 	decayHeld [2]bool
+	// clock is the latest time of an event (rosFlush).
+	clock time.Time
 	// idlePending: Core was in IDLE, the base rates are not written yet.
 	idlePending bool
 
@@ -462,6 +464,16 @@ func (c *Core) rosFlush(now time.Time) {
 	s := c.ros
 	if s == nil {
 		return
+	}
+	// The time of the stepper does not go back. The events do not come in
+	// the order of their times: a throughput sample has the time of its
+	// read, and a slow read of the API comes after newer pings. On 03.12
+	// a write from such a sample set lastWrite in the past, and the next
+	// ping wrote again 150 ms later (min_write_interval_s 2).
+	if now.Before(s.clock) {
+		now = s.clock
+	} else {
+		s.clock = now
 	}
 	if !s.known {
 		return

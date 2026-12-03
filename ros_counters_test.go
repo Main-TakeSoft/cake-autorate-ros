@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"strconv"
 	"strings"
 	"testing"
@@ -93,11 +94,12 @@ func (a *queueBytesAPI) Close() {}
 // max-limit); interface: rx-byte/tx-byte.
 func TestROSCountersSource(t *testing.T) {
 	cfg := rosTestConfig()
-	if cfg.RouterOS.CountersSource != "interface" {
+	if cfg.RouterOS.CountersSource != "monitor" {
 		t.Fatalf("default %q", cfg.RouterOS.CountersSource)
 	}
 	api := &queueBytesAPI{bytes: "5000/90000"}
 	r := &rosLink{cfg: cfg.RouterOS, readAPI: api}
+	cfg.RouterOS.CountersSource = "interface"
 	if rx, tx, err := r.readCounters(); err != nil || rx != 111 || tx != 222 {
 		t.Fatalf("interface: %d %d %v", rx, tx, err)
 	}
@@ -111,6 +113,11 @@ func TestROSCountersSource(t *testing.T) {
 	api.bytes = "bad"
 	if _, _, err := r.readCounters(); err == nil {
 		t.Fatal("bad bytes accepted")
+	}
+	// monitor: counters_interval_ms has no effect, and the config is valid.
+	cfg.RouterOS.CountersSource, cfg.RouterOS.CountersIntervalMs = "monitor", 500
+	if err := cfg.RouterOS.validate(cfg); err != nil || len(cfg.Warnings()) != 0 {
+		t.Fatalf("monitor with counters_interval_ms 500: %v %v", err, cfg.Warnings())
 	}
 	cfg.RouterOS.CountersSource = "x"
 	if err := cfg.RouterOS.validate(cfg); err == nil {
@@ -161,4 +168,39 @@ func TestROSCounterWindow(t *testing.T) {
 	if len(w.pts) > 4 {
 		t.Fatalf("%d points kept", len(w.pts))
 	}
+}
+
+// counters_source monitor: the replies of the stream are the throughput
+// samples; the loop still checks the gate.
+func TestROSLink_Monitor(t *testing.T) {
+	cfg := rosTestConfig().RouterOS
+	api := &fakeROSAPI{gw: "10.0.0.1%ether1", limit: "30M/210M"}
+	r := &rosLink{cfg: cfg, name: "lte", logger: testLogger(t), readAPI: api, events: make(chan rosEvent, 10)}
+	r.monitor = func(ctx context.Context, on func(rxBps, txBps int64)) error {
+		on(150_000_000, 40_000_000)
+		<-ctx.Done()
+		return nil
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	rateCh := make(chan RateStats, 1)
+	done := make(chan struct{})
+	go func() { r.run(ctx, rateCh); close(done) }()
+	select {
+	case st := <-rateCh:
+		if st.DlRateKbps != 150000 || st.UlRateKbps != 40000 {
+			t.Fatalf("sample %+v, want 150000/40000 kbps", st)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no sample")
+	}
+	select {
+	case ev := <-r.events:
+		if ev.kind != rosEvSync || !ev.open || ev.dl != 210000 {
+			t.Fatalf("gate event %+v", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no gate event")
+	}
+	cancel()
+	<-done
 }

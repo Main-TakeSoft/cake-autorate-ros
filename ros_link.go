@@ -50,6 +50,9 @@ type rosLink struct {
 	lastWriteAt time.Time
 	reflGuard   *rosReflectorGuard
 	statsTicker *time.Ticker // routeros.stats_interval_min (nil: not started or off)
+	// monitor is the stream of monitor-traffic (nil: rosMonitorTraffic;
+	// tests set it). It calls on for each reply until an error or ctx.
+	monitor func(ctx context.Context, on func(rxBps, txBps int64)) error
 
 	// Only the goroutine of run uses these.
 	started   bool
@@ -98,6 +101,10 @@ func (r *rosLink) send(ctx context.Context, ev rosEvent) {
 // rateCh. Each gate_interval_s, it checks the gate. It ends with ctx.
 func (r *rosLink) run(ctx context.Context, rateCh chan<- RateStats) {
 	defer r.readAPI.Close()
+	if r.cfg.CountersSource == rosCountersMonitor {
+		r.runMonitor(ctx, rateCh)
+		return
+	}
 	interval := time.Duration(r.cfg.CountersIntervalMs) * time.Millisecond
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -116,8 +123,11 @@ func (r *rosLink) run(ctx context.Context, rateCh chan<- RateStats) {
 			nextGate = now.Add(secondsDur(r.cfg.GateIntervalS))
 			r.checkGate(ctx, now)
 		}
-		t := time.Now()
+		t0 := time.Now()
 		rx, tx, err := r.readCounters()
+		// The time of the counters: the middle of the request (a slow
+		// reply does not move the sample).
+		t := t0.Add(time.Since(t0) / 2)
 		if err != nil {
 			r.logErr(t, "reading counters (%s): %v", r.counterName(), err)
 			win.reset()
@@ -139,6 +149,61 @@ func (r *rosLink) run(ctx context.Context, rateCh chan<- RateStats) {
 	}
 }
 
+// runMonitor is run with counters_source monitor: a goroutine gets the
+// stream of /interface/monitor-traffic (one reply each second, on its own
+// API connection), and this loop checks the gate.
+func (r *rosLink) runMonitor(ctx context.Context, rateCh chan<- RateStats) {
+	monitor := r.monitor
+	if monitor == nil {
+		monitor = func(ctx context.Context, on func(rxBps, txBps int64)) error {
+			return rosMonitorTraffic(ctx, r.cfg, r.cfg.Interface, r.logger, on)
+		}
+	}
+	go func() {
+		var failing bool
+		var logged time.Time
+		for ctx.Err() == nil {
+			err := monitor(ctx, func(rxBps, txBps int64) {
+				if failing {
+					r.logger.Infof("[%s] routeros: monitor-traffic works again", r.name)
+					failing = false
+				}
+				select {
+				case rateCh <- RateStats{DlRateKbps: float64(rxBps) / 1000, UlRateKbps: float64(txBps) / 1000, Timestamp: time.Now()}:
+				case <-ctx.Done():
+				}
+			})
+			if ctx.Err() != nil {
+				return
+			}
+			if now := time.Now(); !failing || now.Sub(logged) >= time.Minute {
+				r.logger.Errorf("[%s] routeros: monitor-traffic %s: %v", r.name, r.cfg.Interface, err)
+				logged = now
+			}
+			failing = true
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Second):
+			}
+		}
+	}()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	var nextGate time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		if now := time.Now(); !now.Before(nextGate) {
+			nextGate = now.Add(secondsDur(r.cfg.GateIntervalS))
+			r.checkGate(ctx, now)
+		}
+	}
+}
+
 // readCounters reads the byte counters of the source (counters_source):
 // rx is the download, tx the upload.
 func (r *rosLink) readCounters() (rx, tx int64, err error) {
@@ -149,8 +214,11 @@ func (r *rosLink) readCounters() (rx, tx int64, err error) {
 }
 
 func (r *rosLink) counterName() string {
-	if r.cfg.CountersSource == rosCountersQueue {
+	switch r.cfg.CountersSource {
+	case rosCountersQueue:
 		return "queue " + r.cfg.Queue
+	case rosCountersMonitor:
+		return "monitor-traffic " + r.cfg.Interface
 	}
 	return "interface " + r.cfg.Interface
 }
