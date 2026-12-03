@@ -373,10 +373,10 @@ func (c *Core) HandleRate(stats RateStats) {
 
 	// Update load percentages
 	// ROS: against the applied limit with the stepper (ros_step.go).
-	if b := c.loadBaseKbps(DL); b > 0 {
+	if b := c.loadBaseKbps(DL, stats.Timestamp); b > 0 {
 		c.dl.loadPercent = stats.DlRateKbps / b
 	}
-	if b := c.loadBaseKbps(UL); b > 0 {
+	if b := c.loadBaseKbps(UL, stats.Timestamp); b > 0 {
 		c.ul.loadPercent = stats.UlRateKbps / b
 	}
 	// A throughput sample at low load between two ping replies is also a

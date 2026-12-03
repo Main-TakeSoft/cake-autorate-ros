@@ -515,6 +515,16 @@ func (r *RouterOSConfig) upBlockWindow(thr int) int {
 	return v
 }
 
+// sampleSpan is the time that a throughput sample covers: 1 s of
+// monitor-traffic (and a margin for the delivery), else the window of the
+// counters (at least one interval).
+func (r *RouterOSConfig) sampleSpan() time.Duration {
+	if r.CountersSource == rosCountersMonitor {
+		return 1200 * time.Millisecond
+	}
+	return time.Duration(max(r.CountersWindowMs, r.CountersIntervalMs)+200) * time.Millisecond
+}
+
 // statsInterval is stats_interval_min (default 15; 0: off).
 func (r *RouterOSConfig) statsInterval() time.Duration {
 	m := defaultStatsIntervalMin

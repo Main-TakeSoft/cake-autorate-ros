@@ -400,3 +400,29 @@ func TestROS_UpBlockWindow(t *testing.T) {
 		t.Fatal("up_block_window 7 > window 6 accepted")
 	}
 }
+
+// A throughput sample that covers the time before a decrease is measured
+// against the old limit (03.12 23:39:27: "load 187%" at 40M).
+func TestROS_LoadAfterDecrease(t *testing.T) {
+	c, act, t0, buf := newBaseCore(t)
+	c.ros.sampleSpan = 1200 * time.Millisecond
+	ts := t0.Add(10 * time.Second)
+	c.ul.shaperRateKbps = 20000
+	c.ul.lastBBTime = ts
+	c.ul.delayWindowCount = 3
+	c.rosAfterPing(PingResult{Reflector: "1.1.1.1", RTT: 90 * time.Millisecond, Timestamp: ts})
+	if len(act.writes) != 1 || act.writes[0][1] != 20000 {
+		t.Fatalf("writes %v, want UL 30M -> 20M", act.writes)
+	}
+	if !strings.Contains(buf.String(), "achieved") || !strings.Contains(buf.String(), "no high load") {
+		t.Fatalf("log:\n%s", buf.String())
+	}
+	c.HandleRate(RateStats{DlRateKbps: 1000, UlRateKbps: 28000, Timestamp: ts.Add(800 * time.Millisecond)})
+	if got := c.ul.loadPercent; got < 0.93 || got > 0.94 {
+		t.Fatalf("load %.2f in the sample over the change, want 28/30", got)
+	}
+	c.HandleRate(RateStats{DlRateKbps: 1000, UlRateKbps: 19000, Timestamp: ts.Add(2 * time.Second)})
+	if got := c.ul.loadPercent; got != 0.95 {
+		t.Fatalf("load %.2f after the change, want 19/20", got)
+	}
+}

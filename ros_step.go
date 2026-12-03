@@ -128,6 +128,12 @@ type rosState struct {
 	// upBlockWindow: no step up at high load with this many pings over the
 	// threshold in the delay window (up_block_window).
 	upBlockWindow int
+	// sampleSpan is the time that a throughput sample covers before its
+	// time; prevApplied and changedAt are the limit before the last change
+	// of each direction and the time of the change (loadBaseKbps).
+	sampleSpan  time.Duration
+	prevApplied [2]int
+	changedAt   [2]time.Time
 	// upWinHeld: the steps up that up_block_window held (upWinFlag: the
 	// hold of the direction is counted).
 	upWinHeld int
@@ -339,6 +345,11 @@ func (w *rosWhy) describe(c *Core, dir Direction, from, to int, now time.Time) s
 		if w.cappedFrom > 0 {
 			fmt.Fprintf(&b, ", down_max_steps %d (rate %d kbps)", c.ros.downMaxSteps[dirIdx(dir)], w.cappedFrom)
 		}
+		if h := c.ros.high[dirIdx(dir)]; h.since.IsZero() {
+			b.WriteString("; no high load")
+		} else {
+			fmt.Fprintf(&b, "; high load for %.1fs", now.Sub(h.since).Seconds())
+		}
 	case w.decays > 0:
 		fmt.Fprintf(&b, "down: decay to base %d kbps (%d steps", base, w.decays)
 		if w.lowLoadFor > 0 {
@@ -394,6 +405,7 @@ func (c *Core) EnableROS(r *RouterOSConfig) {
 		downHysteresisKbp: float64(r.DownHysteresisKbps),
 		downGrace:         secondsDur(r.DownGraceS),
 		upBlockWindow:     r.upBlockWindow(c.cfg.BufferbloatDetectionThr),
+		sampleSpan:        r.sampleSpan(),
 		downMaxSteps:      [2]int{r.DownMaxSteps, r.downMaxStepsUl()},
 		downMinLoad:       r.DownMinLoadPct / 100,
 		downLoadWindow:    secondsDur(r.DownLoadWindowS),
@@ -455,11 +467,18 @@ func (c *Core) ROSApplied() (dlKbps, ulKbps int) {
 	return c.ros.applied[0], c.ros.applied[1]
 }
 
-// loadBaseKbps is the rate against which Core measures the load: the
-// applied limit with the stepper, else the shaper rate.
-func (c *Core) loadBaseKbps(dir Direction) float64 {
-	if c.ros != nil && c.ros.known {
-		return float64(c.ros.applied[dirIdx(dir)])
+// loadBaseKbps is the rate against which Core measures the load of a
+// throughput sample at ts: the applied limit with the stepper, else the
+// shaper rate. A sample covers sampleSpan before ts: if the limit went down
+// in that time, the old limit applied for a part of it, and the sample is
+// measured against the old limit (03.12 23:39:27: "load 187%" at 40M).
+func (c *Core) loadBaseKbps(dir Direction, ts time.Time) float64 {
+	if s := c.ros; s != nil && s.known {
+		i := dirIdx(dir)
+		if !s.changedAt[i].IsZero() && ts.Sub(s.changedAt[i]) < s.sampleSpan && s.prevApplied[i] > s.applied[i] {
+			return float64(s.prevApplied[i])
+		}
+		return float64(s.applied[i])
 	}
 	return c.getDirState(dir).shaperRateKbps
 }
@@ -697,8 +716,8 @@ func (c *Core) rosFlush(now time.Time) {
 		c.ul.shaperRateKbps = float64(s.applied[1])
 		return
 	}
-	c.logger.Infof("[%s] routeros: limit %d/%d -> %d/%d kbps (dl/ul; load %.0f%%/%.0f%%)",
-		c.name, s.applied[0], s.applied[1], target[0], target[1], 100*c.dl.loadPercent, 100*c.ul.loadPercent)
+	c.logger.Infof("[%s] routeros: limit %d/%d -> %d/%d kbps (dl/ul; load %.0f%%/%.0f%%, achieved %.0f/%.0f kbps)",
+		c.name, s.applied[0], s.applied[1], target[0], target[1], 100*c.dl.loadPercent, 100*c.ul.loadPercent, c.dl.achievedKbps, c.ul.achievedKbps)
 	for _, dir := range Directions() {
 		i := dirIdx(dir)
 		if target[i] == s.applied[i] {
@@ -738,6 +757,12 @@ func (c *Core) rosFlush(now time.Time) {
 		ds := c.getDirState(dir)
 		ds.lastRequestedKbps = target[i]
 		ds.rateChanges++
+	}
+	for i := range target {
+		if target[i] != s.applied[i] {
+			s.prevApplied[i] = s.applied[i]
+			s.changedAt[i] = s.lastWrite
+		}
 	}
 	s.applied = target
 	if restore && c.state != StateIdle {
