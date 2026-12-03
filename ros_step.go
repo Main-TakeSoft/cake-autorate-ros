@@ -71,8 +71,9 @@ type rosState struct {
 	upInterval        [2]time.Duration // up_interval_s (UL: ul_up_interval_s)
 	upOnlyHighLoad    bool
 	downHysteresisKbp float64
-	downMaxSteps      [2]int  // in steps of the direction; 0: a decrease on bufferbloat has no limit of steps
-	downMinLoad       float64 // fraction, 0: off
+	downGrace         time.Duration // 0: off
+	downMaxSteps      [2]int        // in steps of the direction; 0: a decrease on bufferbloat has no limit of steps
+	downMinLoad       float64       // fraction, 0: off
 	downLoadWindow    time.Duration
 	recoverInterval   time.Duration    // 0: no recovery
 	aboveHold         time.Duration    // 0: no hold of the decay above the base rate
@@ -144,6 +145,10 @@ type rosState struct {
 	// (in downWrites; a decrease of another cause, e.g. above the maximum
 	// rate, is in neither).
 	downBBWrites, decayWrites int
+	// graceHeld: decreases on bufferbloat that down_grace_s held (events);
+	// graceLogged: the hold of the episode of high load is logged.
+	graceHeld   int
+	graceLogged [2]bool
 	// cuts are the decreases on bufferbloat of each direction: their
 	// number of steps (sum, max) and how many down_max_steps limited.
 	cuts [2]rosCuts
@@ -212,6 +217,7 @@ func (c *Core) rosAfterRate(stats RateStats) {
 		high := c.getDirState(dir).loadPercent >= c.cfg.HighLoadThr
 		if d, ended := s.high[i].update(stats.Timestamp, high, s.minHighGap); ended {
 			s.upHeld[i] = false
+			s.graceLogged[i] = false
 			c.rosEpisodeEnd(dir, d)
 		}
 		if high {
@@ -371,6 +377,7 @@ func (c *Core) EnableROS(r *RouterOSConfig) {
 		upInterval:        [2]time.Duration{secondsDur(r.UpIntervalS), r.ulUpInterval()},
 		upOnlyHighLoad:    r.UpOnlyHighLoad,
 		downHysteresisKbp: float64(r.DownHysteresisKbps),
+		downGrace:         secondsDur(r.DownGraceS),
 		downMaxSteps:      [2]int{r.DownMaxSteps, r.downMaxStepsUl()},
 		downMinLoad:       r.DownMinLoadPct / 100,
 		downLoadWindow:    secondsDur(r.DownLoadWindowS),
@@ -507,6 +514,18 @@ func (c *Core) rosFlush(now time.Time) {
 		r := ds.shaperRateKbps
 
 		switch {
+		case r < float64(a)-s.downHysteresisKbp && a <= maxQ && s.downGrace > 0 &&
+			s.why[i].bbDecreases > 0 && !s.high[i].since.IsZero() && now.Sub(s.high[i].since) < s.downGrace:
+			// The start of a load: the delay of the slow start, not
+			// a lower capacity. No decrease.
+			s.graceHeld++
+			if !s.graceLogged[i] {
+				s.graceLogged[i] = true
+				c.logger.Infof("[%s] routeros: [%s] decrease held: bufferbloat %.1fs after the start of high load < down_grace_s %.0fs; %s",
+					c.name, dir, now.Sub(s.high[i].since).Seconds(), s.downGrace.Seconds(), s.why[i].describe(c, dir, a, floorStep(r, step), now))
+			}
+			ds.shaperRateKbps = float64(a)
+			s.why[i] = rosWhy{}
 		case r < float64(a)-s.downHysteresisKbp && a <= maxQ && s.downMinLoad > 0 &&
 			s.why[i].bbDecreases > 0 && s.peakLoad(i) < s.downMinLoad:
 			// Bufferbloat without load: a delay jump of the link, not

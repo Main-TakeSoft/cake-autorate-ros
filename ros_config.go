@@ -62,6 +62,14 @@ type RouterOSConfig struct {
 	// at the start of a load (a speed test), bufferbloat at a load of 50%
 	// gave one write from 200M to the minimum rate. 0: no limit.
 	DownMaxSteps int `yaml:"down_max_steps" json:"down_max_steps,omitempty"`
+	// DownGraceS: in the first this many seconds of an episode of high load
+	// (after low load, as for above_base_min_high_s with
+	// above_base_min_high_gap_s), bufferbloat does not decrease the limit
+	// (held "grace"): at the start of a TCP load (slow start), the delay
+	// jumps before the queue limits the rate. On 03.12 22:02 (speed test,
+	// achieved 294M at the limit 200M, window 6/6) it gave 200 -> 160 ->
+	// 120M in 2 s and 137 Mbit/s instead of 191. 0: off.
+	DownGraceS float64 `yaml:"down_grace_s" json:"down_grace_s,omitempty"`
 	// DownMaxStepsUl: down_max_steps of the upload (in steps of the
 	// upload). Default: down_max_steps.
 	DownMaxStepsUl *int `yaml:"down_max_steps_ul" json:"down_max_steps_ul,omitempty"`
@@ -284,6 +292,9 @@ func (r *RouterOSConfig) validate(c *Config) error {
 	}
 	if v := r.statsInterval(); v < 0 || (v > 0 && v < time.Minute) {
 		return fmt.Errorf("routeros: stats_interval_min must be 0 (off) or 1 or more")
+	}
+	if r.DownGraceS < 0 {
+		return fmt.Errorf("routeros: down_grace_s must not be negative (0: off)")
 	}
 	if r.DownMaxSteps < 0 || r.downMaxStepsUl() < 0 {
 		return fmt.Errorf("routeros: down_max_steps and down_max_steps_ul must not be negative (0: no limit)")
@@ -510,6 +521,7 @@ func printROSDefaults() {
 	fmt.Printf("#   up_interval_s: %g\n", r.UpIntervalS)
 	fmt.Printf("#   up_only_high_load: %t\n", r.UpOnlyHighLoad)
 	fmt.Printf("#   down_hysteresis_kbps: %d\n", r.DownHysteresisKbps)
+	fmt.Printf("#   down_grace_s: %g  # no decrease on bufferbloat in the first seconds of high load; 0: off\n", r.DownGraceS)
 	fmt.Printf("#   down_max_steps: %d  # one decrease on bufferbloat at most this many steps; 0: no limit\n", r.DownMaxSteps)
 	fmt.Printf("#   down_max_steps_ul: %d  # default down_max_steps\n", r.downMaxStepsUl())
 	fmt.Printf("#   down_min_load_pct: %g  # 0: off\n", r.DownMinLoadPct)

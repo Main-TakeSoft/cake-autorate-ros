@@ -179,6 +179,7 @@ type rosCounters struct {
 	upHigh, recoverStep, recoverFull  int
 	idle                              int
 	held, aboveHeld, minHighHeld      int
+	graceHeld                         int
 	blocked                           [rosBlockCauses]int
 	pings, timeouts                   int
 	toIdle, toRunning                 int
@@ -195,7 +196,8 @@ func (s *rosState) counters() rosCounters {
 		recoverFull: s.recoverFullWrites,
 		idle:        s.idleWrites,
 		held:        s.held, aboveHeld: s.aboveHeld, minHighHeld: s.minHighHeld,
-		pings: s.pings, timeouts: s.timeouts,
+		graceHeld: s.graceHeld,
+		pings:     s.pings, timeouts: s.timeouts,
 		toIdle: s.toIdle, toRunning: s.toRunning,
 	}
 	for i := range s.blocked {
@@ -220,6 +222,7 @@ func (k rosCounters) sub(o rosCounters) rosCounters {
 	d.held -= o.held
 	d.aboveHeld -= o.aboveHeld
 	d.minHighHeld -= o.minHighHeld
+	d.graceHeld -= o.graceHeld
 	for c := range d.blocked {
 		d.blocked[c] -= o.blocked[c]
 	}
@@ -270,7 +273,7 @@ func (c *Core) ROSStatsLine(g *rosReflectorGuard, now time.Time) string {
 	}
 	fmt.Fprintf(&b, ", decay %d; up high %d, recover %d, full %d; idle %d",
 		d.decay, d.upHigh, d.recoverStep, d.recoverFull, d.idle)
-	fmt.Fprintf(&b, "; held bb %d, decay %d, up %d", d.held, d.aboveHeld, d.minHighHeld)
+	fmt.Fprintf(&b, "; held bb %d, grace %d, decay %d, up %d", d.held, d.graceHeld, d.aboveHeld, d.minHighHeld)
 	blocked, causes := 0, []string{}
 	for cause, n := range d.blocked {
 		if n > 0 {

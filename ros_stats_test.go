@@ -3,7 +3,9 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -90,7 +92,7 @@ func TestROS_StatsLine(t *testing.T) {
 	line := c.ROSStatsLine(g, t0.Add(15*time.Minute))
 	for _, want := range []string{
 		"stats since start: limit 220000/30000 kbps (dl/ul), RUNNING, gate open",
-		"writes 1;", "up high 1, recover 0, full 0", "held bb 0, decay 0, up 1",
+		"writes 1;", "up high 1, recover 0, full 0", "held bb 0, grace 0, decay 0, up 1",
 		"blocked 0;", "reflectors replaced 3, postponed 1, link loss 2", "pings 10, missed 2 (20.0%)",
 	} {
 		if !strings.Contains(line, want) {
@@ -230,5 +232,81 @@ func TestROS_DownMaxStepsUl(t *testing.T) {
 	cfg.RouterOS.DownMaxStepsUl = &neg
 	if err := cfg.RouterOS.validate(cfg); err == nil {
 		t.Fatal("down_max_steps_ul -1 accepted")
+	}
+}
+
+// down_grace_s: bufferbloat in the first seconds of high load (the TCP
+// slow start of a speed test) does not decrease the limit; later it does.
+func TestROS_DownGrace(t *testing.T) {
+	c, act, t0, buf := newBaseCore(t)
+	c.ros.downGrace = 4 * time.Second
+	c.dl.shaperRateKbps = 200000
+	bb := func(at time.Duration) {
+		ts := t0.Add(at)
+		c.dl.shaperRateKbps = 150000
+		c.dl.lastBBTime = ts
+		c.dl.delayWindowCount = 6
+		c.rosAfterPing(PingResult{Reflector: "1.1.1.1", RTT: 250 * time.Millisecond, Timestamp: ts})
+	}
+	highLoad(c, t0, 10*time.Second, 11*time.Second, 290000) // the episode starts at 10 s
+	bb(11 * time.Second)
+	bb(13 * time.Second)
+	if len(act.writes) != 0 || c.ros.graceHeld != 2 || c.dl.shaperRateKbps != 200000 {
+		t.Fatalf("writes %v graceHeld %d rate %.0f in the grace", act.writes, c.ros.graceHeld, c.dl.shaperRateKbps)
+	}
+	if n := strings.Count(buf.String(), "down_grace_s"); n != 1 {
+		t.Fatalf("%d log lines of the grace, want 1:\n%s", n, buf.String())
+	}
+	highLoad(c, t0, 11*time.Second, 15*time.Second, 290000)
+	bb(15 * time.Second)
+	if len(act.writes) != 1 || act.writes[0][0] != 140000 {
+		t.Fatalf("writes %v after the grace, want a cut", act.writes)
+	}
+	// Without high load (no episode), no grace.
+	c2, act2, t2, _ := newBaseCore(t)
+	c2.ros.downGrace = 4 * time.Second
+	c2.dl.shaperRateKbps = 150000
+	c2.dl.lastBBTime = t2.Add(time.Second)
+	c2.dl.delayWindowCount = 6
+	c2.rosAfterPing(PingResult{Reflector: "1.1.1.1", RTT: 250 * time.Millisecond, Timestamp: t2.Add(time.Second)})
+	if len(act2.writes) != 1 {
+		t.Fatalf("writes %v without high load, want a cut", act2.writes)
+	}
+}
+
+// eofAPI fails the first n commands with EOF (a broken session).
+type eofAPI struct {
+	fakeROSAPI
+	fails int
+	sets  []string
+}
+
+func (f *eofAPI) Run(args ...string) ([]map[string]string, error) {
+	if f.fails > 0 {
+		f.fails--
+		return nil, io.EOF
+	}
+	if args[0] == "/queue/simple/set" {
+		f.sets = append(f.sets, args[2])
+	}
+	return f.fakeROSAPI.Run(args...)
+}
+
+// After EOF the write reconnects and tries once more.
+func TestROSLink_WriteRetry(t *testing.T) {
+	cfg := rosTestConfig().RouterOS
+	var buf bytes.Buffer
+	logger, _ := newLogger(false, "", 0, &buf)
+	api := &eofAPI{fakeROSAPI: fakeROSAPI{limit: "30M/200M"}, fails: 1}
+	r := &rosLink{cfg: cfg, name: "lte", logger: logger, writeAPI: api, queueID: "*1"}
+	if err := r.writeLimit("30000000/200000000"); err != nil {
+		t.Fatalf("write after one EOF: %v", err)
+	}
+	if len(api.sets) != 1 || !strings.Contains(buf.String(), "reconnecting, one more try") || !strings.Contains(buf.String(), "set after a reconnect") {
+		t.Fatalf("sets %v log:\n%s", api.sets, buf.String())
+	}
+	api.fails = 2
+	if err := r.writeLimit("30000000/200000000"); err == nil {
+		t.Fatal("two EOFs: no error")
 	}
 }

@@ -9,7 +9,11 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"time"
+
+	"github.com/go-routeros/routeros/v3"
 )
 
 type rosEventKind int
@@ -285,20 +289,48 @@ func (c *LinkController) SetLimit(dlKbps, ulKbps int) bool {
 		return true
 	}
 	defer func() { r.lastWriteAt = time.Now() }()
+	return r.writeLimit(ml) == nil
+}
+
+// writeLimit sets max-limit. After an error of the connection (EOF, a
+// timeout: rosConn closes it), it connects again and tries once more: on
+// 03.12 a broken API session gave "EOF" and a failed write. A second write
+// is safe also if the first one came through (it sets a value). An error
+// of RouterOS (!trap) is not tried again.
+func (r *rosLink) writeLimit(ml string) error {
+	var err error
+	for attempt := 1; attempt <= 2; attempt++ {
+		err = r.writeOnce(ml)
+		if err == nil {
+			if attempt > 1 {
+				r.logger.Infof("[%s] routeros: max-limit=%s set after a reconnect", r.name, ml)
+			}
+			return nil
+		}
+		var devErr *routeros.DeviceError
+		if attempt == 1 && !errors.As(err, &devErr) {
+			r.logger.Infof("[%s] routeros: setting max-limit=%s: %v; reconnecting, one more try", r.name, ml, err)
+			continue
+		}
+		break
+	}
+	r.logger.Errorf("[%s] routeros: setting max-limit=%s: %v", r.name, ml, err)
+	return err
+}
+
+func (r *rosLink) writeOnce(ml string) error {
 	if r.queueID == "" {
 		id, _, _, err := rosReadQueue(r.writeAPI, r.cfg.Queue)
 		if err != nil {
-			c.logger.Errorf("[%s] routeros: finding queue %s: %v", c.name, r.cfg.Queue, err)
-			return false
+			return fmt.Errorf("finding queue %s: %w", r.cfg.Queue, err)
 		}
 		r.queueID = id
 	}
 	if _, err := r.writeAPI.Run("/queue/simple/set", "=.id="+r.queueID, "=max-limit="+ml); err != nil {
-		c.logger.Errorf("[%s] routeros: setting max-limit=%s: %v", c.name, ml, err)
 		r.queueID = ""
-		return false
+		return err
 	}
-	return true
+	return nil
 }
 
 // rosStop sets the stop limit (if configured) at a normal stop, while the

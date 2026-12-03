@@ -45,11 +45,12 @@ func runReplay(args []string) int {
 	recoverFulls := fs.String("recoverfull", "", "comma-separated routeros.base_recover_full_after_s variants (0: off), e.g. 0,60,90,180")
 	ulMinHighs := fs.String("ulminhigh", "", "comma-separated routeros.ul_above_base_min_high_s variants (0: off), e.g. 2,5")
 	ulUps := fs.String("ulup", "", "comma-separated routeros.ul_up_interval_s variants, e.g. 10,20,45")
+	downGraces := fs.String("downgrace", "", "comma-separated routeros.down_grace_s variants (0: off), e.g. 0,2,4,6")
 	downMaxUls := fs.String("downmaxul", "", "comma-separated routeros.down_max_steps_ul variants (0: no limit), e.g. 0,1,2")
 	downMaxs := fs.String("downmax", "", "comma-separated routeros.down_max_steps variants (0: no limit), e.g. 0,1,2,3")
 	replMins := fs.String("replmin", "", "comma-separated routeros.reflector_replace_min_interval_s variants (0: off), e.g. 0,30")
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "usage: %s replay [-modes M1,M2] [-config FILE]... [-thr T1,T2] [-minload P1,P2] [-recover S1,S2] [-idlebase 0,1] [-abovehold S1,S2] [-minhigh S1,S2] [-minhighgap S1,S2] [-recoverfull S1,S2] [-ulminhigh S1,S2] [-ulup S1,S2] [-downmax N1,N2] [-downmaxul N1,N2] [-replmin S1,S2] RECORDING.jsonl[.gz]...\n", os.Args[0])
+		fmt.Fprintf(fs.Output(), "usage: %s replay [-modes M1,M2] [-config FILE]... [-thr T1,T2] [-minload P1,P2] [-recover S1,S2] [-idlebase 0,1] [-abovehold S1,S2] [-minhigh S1,S2] [-minhighgap S1,S2] [-recoverfull S1,S2] [-ulminhigh S1,S2] [-ulup S1,S2] [-downgrace S1,S2] [-downmax N1,N2] [-downmaxul N1,N2] [-replmin S1,S2] RECORDING.jsonl[.gz]...\n", os.Args[0])
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -89,6 +90,7 @@ func runReplay(args []string) int {
 		{"ulminhigh", "umh", ulMinHighs, func(v *replayVariant, x float64) { v.ulMinHighS = x }, nil},
 		{"ulup", "uup", ulUps, func(v *replayVariant, x float64) { v.ulUpS = x }, nil},
 		{"downmax", "dm", downMaxs, func(v *replayVariant, x float64) { v.downMax = x }, func(x float64) bool { return x == float64(int(x)) }},
+		{"downgrace", "dg", downGraces, func(v *replayVariant, x float64) { v.downGraceS = x }, nil},
 		{"downmaxul", "dmu", downMaxUls, func(v *replayVariant, x float64) { v.downMaxUl = x }, func(x float64) bool { return x == float64(int(x)) }},
 		{"replmin", "rm", replMins, func(v *replayVariant, x float64) { v.replMinS = x }, nil},
 	}
@@ -223,6 +225,7 @@ type replayVariant struct {
 	replMinS     float64 // routeros.reflector_replace_min_interval_s, -1: unchanged
 	downMax      float64 // routeros.down_max_steps, -1: unchanged
 	downMaxUl    float64 // routeros.down_max_steps_ul, -1: unchanged
+	downGraceS   float64 // routeros.down_grace_s, -1: unchanged
 	ulMinHighS   float64 // routeros.ul_above_base_min_high_s, -1: unchanged
 	ulUpS        float64 // routeros.ul_up_interval_s, -1: unchanged
 	mode         string  // "config": the mode of the config
@@ -231,7 +234,7 @@ type replayVariant struct {
 // newReplayVariant returns a variant that changes nothing.
 func newReplayVariant(base *Config) replayVariant {
 	return replayVariant{base: base, thrMs: -1, minLoadPct: -1, recoverS: -1, idleBase: -1,
-		aboveHoldS: -1, minHighS: -1, minHighGapS: -1, recoverFullS: -1, replMinS: -1, downMax: -1, downMaxUl: -1, ulMinHighS: -1, ulUpS: -1, mode: "config"}
+		aboveHoldS: -1, minHighS: -1, minHighGapS: -1, recoverFullS: -1, replMinS: -1, downMax: -1, downMaxUl: -1, downGraceS: -1, ulMinHighS: -1, ulUpS: -1, mode: "config"}
 }
 
 // config returns a copy of cfg with the changes of the variant.
@@ -297,6 +300,9 @@ func (v replayVariant) config(header *Config) (*Config, error) {
 	if v.downMax >= 0 {
 		ros.DownMaxSteps = int(v.downMax)
 	}
+	if v.downGraceS >= 0 {
+		ros.DownGraceS = v.downGraceS
+	}
 	if v.downMaxUl >= 0 {
 		n := int(v.downMaxUl)
 		ros.DownMaxStepsUl = &n
@@ -323,6 +329,7 @@ type replayStats struct {
 	blocked     [2][rosBlockCauses]int
 	haveBlocked bool
 	cuts        [2]rosCuts // the decreases on bufferbloat
+	graceHeld   int        // decreases held by down_grace_s (events)
 	// episodes are the lengths of the high load of each direction (DL,
 	// UL): with above_base_min_high_gap_s (gap) and with each low sample
 	// as a break (strict).
@@ -620,6 +627,7 @@ func replayROS(path string, v replayVariant) (*replayStats, error) {
 		}
 		st.blocked = core.ros.blocked
 		st.cuts = core.ros.cuts
+		st.graceHeld = core.ros.graceHeld
 	}
 	return st, err
 }
@@ -686,6 +694,9 @@ func (s *replayStats) printEpisodes() {
 	for i, name := range []string{"dl", "ul"} {
 		e := &s.episodes[i]
 		fmt.Printf("      high load %s: gap %gs %s; strict %s\n", name, s.episodeGap.Seconds(), f(e.gapN, e.gapMax), f(e.strictN, e.strictMax))
+		if i == 0 && s.graceHeld > 0 {
+			fmt.Printf("      held by down_grace_s: %d decreases (dl+ul)\n", s.graceHeld)
+		}
 		if k := s.cuts[i]; k.n > 0 {
 			fmt.Printf("      bb cuts %s: %d, steps mean %.1f max %d, limited by down_max_steps %d\n",
 				name, k.n, float64(k.steps)/float64(k.n), k.maxSteps, k.capped)
