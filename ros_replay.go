@@ -45,12 +45,13 @@ func runReplay(args []string) int {
 	recoverFulls := fs.String("recoverfull", "", "comma-separated routeros.base_recover_full_after_s variants (0: off), e.g. 0,60,90,180")
 	ulMinHighs := fs.String("ulminhigh", "", "comma-separated routeros.ul_above_base_min_high_s variants (0: off), e.g. 2,5")
 	ulUps := fs.String("ulup", "", "comma-separated routeros.ul_up_interval_s variants, e.g. 10,20,45")
+	cwindows := fs.String("cwindow", "", "comma-separated routeros.counters_window_ms variants: the throughput samples of the recording averaged over this window (recordings of v0.1.4 or older: one difference of 500 ms), e.g. 0,1000,1500,2000")
 	downGraces := fs.String("downgrace", "", "comma-separated routeros.down_grace_s variants (0: off), e.g. 0,2,4,6")
 	downMaxUls := fs.String("downmaxul", "", "comma-separated routeros.down_max_steps_ul variants (0: no limit), e.g. 0,1,2")
 	downMaxs := fs.String("downmax", "", "comma-separated routeros.down_max_steps variants (0: no limit), e.g. 0,1,2,3")
 	replMins := fs.String("replmin", "", "comma-separated routeros.reflector_replace_min_interval_s variants (0: off), e.g. 0,30")
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "usage: %s replay [-modes M1,M2] [-config FILE]... [-thr T1,T2] [-minload P1,P2] [-recover S1,S2] [-idlebase 0,1] [-abovehold S1,S2] [-minhigh S1,S2] [-minhighgap S1,S2] [-recoverfull S1,S2] [-ulminhigh S1,S2] [-ulup S1,S2] [-downgrace S1,S2] [-downmax N1,N2] [-downmaxul N1,N2] [-replmin S1,S2] RECORDING.jsonl[.gz]...\n", os.Args[0])
+		fmt.Fprintf(fs.Output(), "usage: %s replay [-modes M1,M2] [-config FILE]... [-thr T1,T2] [-minload P1,P2] [-recover S1,S2] [-idlebase 0,1] [-abovehold S1,S2] [-minhigh S1,S2] [-minhighgap S1,S2] [-recoverfull S1,S2] [-ulminhigh S1,S2] [-ulup S1,S2] [-cwindow MS1,MS2] [-downgrace S1,S2] [-downmax N1,N2] [-downmaxul N1,N2] [-replmin S1,S2] RECORDING.jsonl[.gz]...\n", os.Args[0])
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -90,6 +91,7 @@ func runReplay(args []string) int {
 		{"ulminhigh", "umh", ulMinHighs, func(v *replayVariant, x float64) { v.ulMinHighS = x }, nil},
 		{"ulup", "uup", ulUps, func(v *replayVariant, x float64) { v.ulUpS = x }, nil},
 		{"downmax", "dm", downMaxs, func(v *replayVariant, x float64) { v.downMax = x }, func(x float64) bool { return x == float64(int(x)) }},
+		{"cwindow", "cw", cwindows, func(v *replayVariant, x float64) { v.cwindowMs = x }, nil},
 		{"downgrace", "dg", downGraces, func(v *replayVariant, x float64) { v.downGraceS = x }, nil},
 		{"downmaxul", "dmu", downMaxUls, func(v *replayVariant, x float64) { v.downMaxUl = x }, func(x float64) bool { return x == float64(int(x)) }},
 		{"replmin", "rm", replMins, func(v *replayVariant, x float64) { v.replMinS = x }, nil},
@@ -226,6 +228,7 @@ type replayVariant struct {
 	downMax      float64 // routeros.down_max_steps, -1: unchanged
 	downMaxUl    float64 // routeros.down_max_steps_ul, -1: unchanged
 	downGraceS   float64 // routeros.down_grace_s, -1: unchanged
+	cwindowMs    float64 // average the throughput samples over this window (ms), -1: no
 	ulMinHighS   float64 // routeros.ul_above_base_min_high_s, -1: unchanged
 	ulUpS        float64 // routeros.ul_up_interval_s, -1: unchanged
 	mode         string  // "config": the mode of the config
@@ -234,7 +237,7 @@ type replayVariant struct {
 // newReplayVariant returns a variant that changes nothing.
 func newReplayVariant(base *Config) replayVariant {
 	return replayVariant{base: base, thrMs: -1, minLoadPct: -1, recoverS: -1, idleBase: -1,
-		aboveHoldS: -1, minHighS: -1, minHighGapS: -1, recoverFullS: -1, replMinS: -1, downMax: -1, downMaxUl: -1, downGraceS: -1, ulMinHighS: -1, ulUpS: -1, mode: "config"}
+		aboveHoldS: -1, minHighS: -1, minHighGapS: -1, recoverFullS: -1, replMinS: -1, downMax: -1, downMaxUl: -1, downGraceS: -1, cwindowMs: -1, ulMinHighS: -1, ulUpS: -1, mode: "config"}
 }
 
 // config returns a copy of cfg with the changes of the variant.
@@ -522,6 +525,11 @@ func replayROS(path string, v replayVariant) (*replayStats, error) {
 	var core *Core
 	var linkName string
 	var refl *replayReflectors
+	// cwin averages the throughput samples (-cwindow): the samples are
+	// integrated into counters (kbit), then as in rosLink.run.
+	var cwin *rosCounterWindow
+	var cumDl, cumUl float64
+	var cumT time.Time
 	var first, last int64 = -1, 0
 	logger := NewDiscardLogger()
 	defer logger.Close()
@@ -538,6 +546,9 @@ func replayROS(path string, v replayVariant) (*replayStats, error) {
 			core = NewCore(&link, lcfg, cfg.RouterOS.MTUDl, cfg.RouterOS.MTUUl, replayActor{}, logger)
 			core.EnableROS(cfg.RouterOS)
 			refl = newReplayReflectors(cfg, lcfg)
+			if v.cwindowMs >= 0 {
+				cwin = &rosCounterWindow{window: time.Duration(v.cwindowMs * float64(time.Millisecond))}
+			}
 		}
 		if ev.Link != "" && ev.Link != linkName {
 			return nil
@@ -573,7 +584,22 @@ func replayROS(path string, v replayVariant) (*replayStats, error) {
 			core.HandlePing(p)
 			refl.ping(ev.Reflector, ev.Timeout, ts)
 		case recRate:
-			core.HandleRate(RateStats{DlRateKbps: ev.DlKbps, UlRateKbps: ev.UlKbps, Timestamp: ts})
+			dl, ul := ev.DlKbps, ev.UlKbps
+			if cwin != nil {
+				// A sample is the rate since the last sample.
+				if !cumT.IsZero() && ts.After(cumT) {
+					el := ts.Sub(cumT).Seconds()
+					cumDl += dl * el
+					cumUl += ul * el
+				} else {
+					cwin.reset()
+				}
+				cumT = ts
+				if d, u, ok := cwin.add(ts, cumDl, cumUl); ok {
+					dl, ul = d, u
+				}
+			}
+			core.HandleRate(RateStats{DlRateKbps: dl, UlRateKbps: ul, Timestamp: ts})
 			for _, dir := range Directions() {
 				st.episodes[dirIdx(dir)].add(ts, core.getDirState(dir).loadPercent >= core.cfg.HighLoadThr, core.ros.minHighGap)
 			}

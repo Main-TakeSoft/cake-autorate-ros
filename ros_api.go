@@ -173,6 +173,29 @@ func rosReadQueue(api rosAPI, queue string) (id string, dlKbps, ulKbps int, err 
 	return res[0][".id"], dlKbps, ulKbps, err
 }
 
+// rosReadQueueBytes returns the byte counters of a simple queue (the
+// traffic that went through it, after its drops). "bytes" is UL/DL, as
+// max-limit.
+func rosReadQueueBytes(api rosAPI, queue string) (dl, ul int64, err error) {
+	res, err := api.Run("/queue/simple/print", "=stats=", "?name="+queue, "=.proplist=bytes")
+	if err != nil {
+		return 0, 0, err
+	}
+	if len(res) != 1 {
+		return 0, 0, fmt.Errorf("simple queue %q: %d entries", queue, len(res))
+	}
+	parts := strings.Split(res[0]["bytes"], "/")
+	if len(parts) != 2 {
+		return 0, 0, fmt.Errorf("simple queue %q: bytes %q not UL/DL", queue, res[0]["bytes"])
+	}
+	ul, err1 := strconv.ParseInt(parts[0], 10, 64)
+	dl, err2 := strconv.ParseInt(parts[1], 10, 64)
+	if err1 != nil || err2 != nil {
+		return 0, 0, fmt.Errorf("simple queue %q: bad bytes %q", queue, res[0]["bytes"])
+	}
+	return dl, ul, nil
+}
+
 // rosActiveInterface returns the interface of the active default route
 // (empty if there is no active default route).
 func rosActiveInterface(api rosAPI) (string, error) {

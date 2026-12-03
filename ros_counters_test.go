@@ -37,6 +37,11 @@ func (a *counterAPI) Run(args ...string) ([]map[string]string, error) {
 			"rx-byte": strconv.FormatInt(int64(sec*float64(a.dlBps/8)), 10),
 			"tx-byte": strconv.FormatInt(int64(sec*float64(a.ulBps/8)), 10),
 		}}, nil
+	case "/queue/simple/print":
+		// The queue passes half of the interface rate.
+		return []map[string]string{{
+			"bytes": strconv.FormatInt(int64(sec*float64(a.ulBps/16)), 10) + "/" + strconv.FormatInt(int64(sec*float64(a.dlBps/16)), 10),
+		}}, nil
 	case "/interface/monitor-traffic":
 		return []map[string]string{{
 			"rx-bits-per-second": strconv.FormatInt(a.monRx, 10),
@@ -54,12 +59,12 @@ func TestROSCompareCounters(t *testing.T) {
 	now := t0
 	api := &counterAPI{now: &now, t0: t0, dlBps: 200_000_000, ulBps: 40_000_000, monRx: 100_000_000, monTx: 20_000_000}
 	var out bytes.Buffer
-	err := rosCompareCounters(api, "ether1", time.Second, 5, &out, func() time.Time { return now }, func(d time.Duration) { now = now.Add(d) })
+	err := rosCompareCounters(api, "ether1", "wan", time.Second, 1500*time.Millisecond, 5, &out, func() time.Time { return now }, func(d time.Duration) { now = now.Add(d) })
 	if err != nil {
 		t.Fatal(err)
 	}
 	s := out.String()
-	for _, want := range []string{"200.0", "40.0", "mean: counters rx 200.0 tx 40.0; monitor-traffic rx 100.0 tx 20.0; ratio counters/monitor rx 2.00 tx 2.00"} {
+	for _, want := range []string{"200.0", "40.0", "mean: counters rx 200.0 tx 40.0; monitor-traffic rx 100.0 tx 20.0; ratio counters/monitor rx 2.00 tx 2.00; queue dl 100.0 ul 20.0"} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("no %q in:\n%s", want, s)
 		}
@@ -71,5 +76,89 @@ func TestROSCompareCounters(t *testing.T) {
 		if got, err := parseRate(in.s); err != nil || got != in.want {
 			t.Errorf("parseRate(%q) = %d, %v; want %d", in.s, got, err, in.want)
 		}
+	}
+}
+
+type queueBytesAPI struct{ bytes string }
+
+func (a *queueBytesAPI) Run(args ...string) ([]map[string]string, error) {
+	if args[0] == "/queue/simple/print" {
+		return []map[string]string{{"bytes": a.bytes}}, nil
+	}
+	return []map[string]string{{"rx-byte": "111", "tx-byte": "222"}}, nil
+}
+func (a *queueBytesAPI) Close() {}
+
+// counters_source queue: the bytes of the simple queue (UL/DL as
+// max-limit); interface: rx-byte/tx-byte.
+func TestROSCountersSource(t *testing.T) {
+	cfg := rosTestConfig()
+	if cfg.RouterOS.CountersSource != "interface" {
+		t.Fatalf("default %q", cfg.RouterOS.CountersSource)
+	}
+	api := &queueBytesAPI{bytes: "5000/90000"}
+	r := &rosLink{cfg: cfg.RouterOS, readAPI: api}
+	if rx, tx, err := r.readCounters(); err != nil || rx != 111 || tx != 222 {
+		t.Fatalf("interface: %d %d %v", rx, tx, err)
+	}
+	cfg.RouterOS.CountersSource = "queue"
+	if err := cfg.RouterOS.validate(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if rx, tx, err := r.readCounters(); err != nil || rx != 90000 || tx != 5000 {
+		t.Fatalf("queue: dl %d ul %d %v, want 90000/5000", rx, tx, err)
+	}
+	api.bytes = "bad"
+	if _, _, err := r.readCounters(); err == nil {
+		t.Fatal("bad bytes accepted")
+	}
+	cfg.RouterOS.CountersSource = "x"
+	if err := cfg.RouterOS.validate(cfg); err == nil {
+		t.Fatal("counters_source x accepted")
+	}
+}
+
+// The window: counters that RouterOS updates in portions each 1 s (rate
+// 1000 units/s), read each 500 ms. One difference gives 0 or 2000; a
+// window of 2 s gives 1000; a counter that went back starts it again.
+func TestROSCounterWindow(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	counter := func(d time.Duration) float64 { return 1000 * float64(int(d.Seconds())) }
+	single := rosCounterWindow{window: 500 * time.Millisecond}
+	win := rosCounterWindow{window: 2 * time.Second}
+	var gotSingle, gotWin []float64
+	for d := time.Duration(0); d <= 6*time.Second; d += 500 * time.Millisecond {
+		if r, _, ok := single.add(t0.Add(d), counter(d), 0); ok {
+			gotSingle = append(gotSingle, r)
+		}
+		if r, _, ok := win.add(t0.Add(d), counter(d), 0); ok && d >= 2*time.Second {
+			gotWin = append(gotWin, r)
+		}
+	}
+	for _, r := range gotSingle {
+		if r != 0 && r != 2000 {
+			t.Fatalf("one difference: %v, want 0 or 2000", gotSingle)
+		}
+	}
+	for _, r := range gotWin {
+		if r != 1000 {
+			t.Fatalf("window 2 s: %v, want 1000", gotWin)
+		}
+	}
+	// Not enough history: the oldest read is the base.
+	w := rosCounterWindow{window: 1500 * time.Millisecond}
+	w.add(t0, 0, 0)
+	if r, _, ok := w.add(t0.Add(500*time.Millisecond), 500, 0); !ok || r != 1000 {
+		t.Fatalf("first rate %v %v, want 1000", r, ok)
+	}
+	// A reset of the counter: no rate, then a new window.
+	if _, _, ok := w.add(t0.Add(time.Second), 10, 0); ok {
+		t.Fatal("rate across a reset")
+	}
+	if r, _, ok := w.add(t0.Add(1500*time.Millisecond), 510, 0); !ok || r != 1000 {
+		t.Fatalf("after the reset %v %v, want 1000", r, ok)
+	}
+	if len(w.pts) > 4 {
+		t.Fatalf("%d points kept", len(w.pts))
 	}
 }

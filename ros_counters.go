@@ -22,6 +22,50 @@ func counterKbps(deltaBytes int64, el float64) float64 {
 	return float64(deltaBytes) * 8 / 1000 / el
 }
 
+// rosCounterWindow computes the throughput from cumulative counters over a
+// sliding window: (the counter now - the counter at the newest read at
+// least window ago) / the time between them. RouterOS updates rx-byte and
+// tx-byte in portions: on 03.12 one difference of 500 ms had 0 or 2
+// portions (tx 73.0 vs 37.7 Mbit/s of monitor-traffic, the next sample
+// lower), and the peak of the load was ~2 times the real load. A window not
+// longer than the interval of the reads is one difference (as before).
+type rosCounterWindow struct {
+	window time.Duration
+	pts    []rosCounterPoint
+}
+
+type rosCounterPoint struct {
+	t      time.Time
+	dl, ul float64
+}
+
+// add adds a read of the counters (any unit) and returns the rates per
+// second over the window. ok is false for the first read and after a
+// counter went back (a reset): then the window starts again.
+func (w *rosCounterWindow) add(t time.Time, dl, ul float64) (dlRate, ulRate float64, ok bool) {
+	if n := len(w.pts); n > 0 && (dl < w.pts[n-1].dl || ul < w.pts[n-1].ul || !t.After(w.pts[n-1].t)) {
+		w.pts = w.pts[:0]
+	}
+	w.pts = append(w.pts, rosCounterPoint{t, dl, ul})
+	base := 0
+	for i := len(w.pts) - 2; i >= 0; i-- {
+		if t.Sub(w.pts[i].t) >= w.window {
+			base = i
+			break
+		}
+	}
+	w.pts = w.pts[base:]
+	if len(w.pts) < 2 {
+		return 0, 0, false
+	}
+	b := w.pts[0]
+	el := t.Sub(b.t).Seconds()
+	return (dl - b.dl) / el, (ul - b.ul) / el, true
+}
+
+// reset forgets the reads (after an error of a read).
+func (w *rosCounterWindow) reset() { w.pts = w.pts[:0] }
+
 // runCounters is the command "counters": it reads the byte counters of the
 // interface as the controller does (rx-byte/tx-byte of /interface/print),
 // and, at the same time, /interface/monitor-traffic, and prints the two
@@ -32,7 +76,9 @@ func runCounters(args []string) int {
 	fs := flag.NewFlagSet("counters", flag.ContinueOnError)
 	configPath := fs.String("config", "/etc/cake-autorate/config.yaml", "path to the configuration file (routeros section)")
 	iface := fs.String("interface", "", "interface (default: routeros.interface)")
+	queue := fs.String("queue", "", "simple queue (default: routeros.queue)")
 	seconds := fs.Int("s", 30, "duration in seconds")
+	windowMs := fs.Int("window-ms", 0, "window of the columns w* in ms (default: routeros.counters_window_ms)")
 	intervalMs := fs.Int("interval-ms", 1000, "interval of the reads in ms (the controller reads each counters_interval_ms)")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -49,6 +95,12 @@ func runCounters(args []string) int {
 	if *iface == "" {
 		*iface = cfg.RouterOS.Interface
 	}
+	if *queue == "" {
+		*queue = cfg.RouterOS.Queue
+	}
+	if *windowMs == 0 {
+		*windowMs = cfg.RouterOS.CountersWindowMs
+	}
 	if *intervalMs < 100 || *seconds < 1 {
 		fmt.Fprintf(os.Stderr, "error: -interval-ms must be 100 or more, -s 1 or more\n")
 		return 2
@@ -59,7 +111,8 @@ func runCounters(args []string) int {
 	defer api.Close()
 	interval := time.Duration(*intervalMs) * time.Millisecond
 	n := int(time.Duration(*seconds) * time.Second / interval)
-	if err := rosCompareCounters(api, *iface, interval, n, os.Stdout, time.Now, time.Sleep); err != nil {
+	window := time.Duration(*windowMs) * time.Millisecond
+	if err := rosCompareCounters(api, *iface, *queue, interval, window, n, os.Stdout, time.Now, time.Sleep); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
 	}
@@ -72,10 +125,12 @@ type rosCounterSample struct {
 	rx, tx, fpRx, fpTx     int64
 	monRx, monTx           int64 // bits per second
 	monFpRx, monFpTx       int64
+	qDl, qUl               int64 // bytes of the simple queue
 	haveFp, haveMon, monFp bool
+	haveQ                  bool
 }
 
-func rosReadCounterSample(api rosAPI, iface string, now func() time.Time) (rosCounterSample, error) {
+func rosReadCounterSample(api rosAPI, iface, queue string, now func() time.Time) (rosCounterSample, error) {
 	var s rosCounterSample
 	s.at = now()
 	res, err := api.Run("/interface/print", "?name="+iface, "=.proplist=rx-byte,tx-byte,fp-rx-byte,fp-tx-byte")
@@ -95,6 +150,11 @@ func rosReadCounterSample(api rosAPI, iface string, now func() time.Time) (rosCo
 	ft, e2 := strconv.ParseInt(res[0]["fp-tx-byte"], 10, 64)
 	if e1 == nil && e2 == nil {
 		s.fpRx, s.fpTx, s.haveFp = fr, ft, true
+	}
+	if queue != "" {
+		if dl, ul, err := rosReadQueueBytes(api, queue); err == nil {
+			s.qDl, s.qUl, s.haveQ = dl, ul, true
+		}
 	}
 	mon, err := api.Run("/interface/monitor-traffic", "=interface="+iface, "=once=")
 	if err == nil && len(mon) > 0 {
@@ -143,28 +203,36 @@ func parseRate(s string) (int64, error) {
 // interval, the rates from the counters (as the controller computes them)
 // and the rates of monitor-traffic, in Mbit/s, then the means and the
 // ratio counters / monitor-traffic.
-func rosCompareCounters(api rosAPI, iface string, interval time.Duration, n int, out io.Writer,
+func rosCompareCounters(api rosAPI, iface, queue string, interval, window time.Duration, n int, out io.Writer,
 	now func() time.Time, sleep func(time.Duration)) error {
-	prev, err := rosReadCounterSample(api, iface, now)
+	prev, err := rosReadCounterSample(api, iface, queue, now)
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "interface %s, interval %v; Mbit/s. counters: rx-byte/tx-byte as the controller (dl = rx, ul = tx); fp: fp-rx-byte/fp-tx-byte; mon: /interface/monitor-traffic\n", iface, interval)
-	fmt.Fprintf(out, "%8s %9s %9s %9s %9s %9s %9s %9s %9s\n", "t", "cnt rx", "cnt tx", "fp rx", "fp tx", "mon rx", "mon tx", "monfp rx", "monfp tx")
-	var sum [8]float64
-	var k [8]int
+	fmt.Fprintf(out, "interface %s, queue %s, interval %v; Mbit/s. cnt: rx-byte/tx-byte (counters_source interface: dl = rx, ul = tx); fp: fp-rx-byte/fp-tx-byte; mon: /interface/monitor-traffic; q: bytes of the simple queue (counters_source queue); w: cnt and q over the window %v (counters_window_ms)\n", iface, queue, interval, window)
+	fmt.Fprintf(out, "%8s %9s %9s %9s %9s %9s %9s %9s %9s %9s %9s %9s %9s %9s %9s\n", "t", "cnt rx", "cnt tx", "fp rx", "fp tx", "mon rx", "mon tx", "monfp rx", "monfp tx", "q dl", "q ul", "w rx", "w tx", "w q dl", "w q ul")
+	var sum [14]float64
+	var k [14]int
+	wc := rosCounterWindow{window: window}
+	wq := rosCounterWindow{window: window}
+	wc.add(prev.at, float64(prev.rx), float64(prev.tx))
+	if prev.haveQ {
+		wq.add(prev.at, float64(prev.qDl), float64(prev.qUl))
+	}
 	start := prev.at
+	var maxv [14]float64
 	mb := func(i int, have bool, v float64) string {
 		if !have {
 			return "-"
 		}
 		sum[i] += v
 		k[i]++
+		maxv[i] = max(maxv[i], v)
 		return fmt.Sprintf("%.1f", v)
 	}
 	for j := 0; j < n; j++ {
 		sleep(interval)
-		cur, err := rosReadCounterSample(api, iface, now)
+		cur, err := rosReadCounterSample(api, iface, queue, now)
 		if err != nil {
 			return err
 		}
@@ -174,7 +242,15 @@ func rosCompareCounters(api rosAPI, iface string, interval time.Duration, n int,
 			continue
 		}
 		fp := cur.haveFp && prev.haveFp
-		fmt.Fprintf(out, "%7.1fs %9s %9s %9s %9s %9s %9s %9s %9s\n", cur.at.Sub(start).Seconds(),
+		// A queue counter that went back (a reset): no rate.
+		q := cur.haveQ && prev.haveQ && cur.qDl >= prev.qDl && cur.qUl >= prev.qUl
+		wrx, wtx, wok := wc.add(cur.at, float64(cur.rx), float64(cur.tx))
+		var wqd, wqu float64
+		wqok := false
+		if cur.haveQ {
+			wqd, wqu, wqok = wq.add(cur.at, float64(cur.qDl), float64(cur.qUl))
+		}
+		fmt.Fprintf(out, "%7.1fs %9s %9s %9s %9s %9s %9s %9s %9s %9s %9s %9s %9s %9s %9s\n", cur.at.Sub(start).Seconds(),
 			mb(0, true, counterKbps(cur.rx-prev.rx, el)/1000),
 			mb(1, true, counterKbps(cur.tx-prev.tx, el)/1000),
 			mb(2, fp, counterKbps(cur.fpRx-prev.fpRx, el)/1000),
@@ -182,7 +258,13 @@ func rosCompareCounters(api rosAPI, iface string, interval time.Duration, n int,
 			mb(4, cur.haveMon, float64(cur.monRx)/1e6),
 			mb(5, cur.haveMon, float64(cur.monTx)/1e6),
 			mb(6, cur.monFp, float64(cur.monFpRx)/1e6),
-			mb(7, cur.monFp, float64(cur.monFpTx)/1e6))
+			mb(7, cur.monFp, float64(cur.monFpTx)/1e6),
+			mb(8, q, counterKbps(cur.qDl-prev.qDl, el)/1000),
+			mb(9, q, counterKbps(cur.qUl-prev.qUl, el)/1000),
+			mb(10, wok, wrx*8/1e6),
+			mb(11, wok, wtx*8/1e6),
+			mb(12, wqok, wqd*8/1e6),
+			mb(13, wqok, wqu*8/1e6))
 		prev = cur
 	}
 	mean := func(i int) float64 {
@@ -195,6 +277,19 @@ func rosCompareCounters(api rosAPI, iface string, interval time.Duration, n int,
 	if k[4] > 0 && mean(4) > 0 && mean(5) > 0 {
 		fmt.Fprintf(out, "; ratio counters/monitor rx %.2f tx %.2f", mean(0)/mean(4), mean(1)/mean(5))
 	}
+	if k[8] > 0 {
+		fmt.Fprintf(out, "; queue dl %.1f ul %.1f", mean(8), mean(9))
+	}
+	fmt.Fprintln(out)
+	// The jumps: the largest sample against the mean, for each source.
+	peak := func(i int) string {
+		if k[i] == 0 || mean(i) <= 0 {
+			return "-"
+		}
+		return fmt.Sprintf("%.2f", maxv[i]/mean(i))
+	}
+	fmt.Fprintf(out, "peak/mean (jumps): cnt rx %s tx %s; mon rx %s tx %s; q dl %s ul %s; w rx %s tx %s; w q dl %s ul %s",
+		peak(0), peak(1), peak(4), peak(5), peak(8), peak(9), peak(10), peak(11), peak(12), peak(13))
 	fmt.Fprintln(out)
 	return nil
 }

@@ -35,6 +35,18 @@ type RouterOSConfig struct {
 	// Interface is the RouterOS interface of the link: rx-byte is the
 	// download, tx-byte the upload.
 	Interface string `yaml:"interface" json:"interface"`
+	// CountersSource is the source of the throughput: "interface" (rx-byte
+	// and tx-byte of Interface; rx counts the download before the queue)
+	// or "queue" (the bytes of the simple queue Queue: the traffic after
+	// the queue, as upstream measures on the interface with CAKE).
+	// Default: interface.
+	CountersSource string `yaml:"counters_source" json:"counters_source,omitempty"`
+	// CountersWindowMs: the throughput is the change of the counters over
+	// the last this many ms (a sliding window over the reads), not over
+	// one interval: RouterOS updates the counters in portions, and one
+	// difference of 500 ms jumped to ~2 times the rate. Default: 1500. Not
+	// longer than counters_interval_ms: one difference (as before).
+	CountersWindowMs int `yaml:"counters_window_ms" json:"counters_window_ms,omitempty"`
 	// CountersIntervalMs is the interval of the counter reads.
 	CountersIntervalMs int `yaml:"counters_interval_ms" json:"counters_interval_ms"`
 	// MTUs for the serialization delay compensation (no sysfs here).
@@ -172,6 +184,12 @@ func (r *RouterOSConfig) applyDefaults() {
 	if r.Interface == "" {
 		r.Interface = "ether1"
 	}
+	if r.CountersSource == "" {
+		r.CountersSource = rosCountersInterface
+	}
+	if r.CountersWindowMs == 0 {
+		r.CountersWindowMs = defaultCountersWindowMs
+	}
 	if r.CountersIntervalMs == 0 {
 		r.CountersIntervalMs = 500
 	}
@@ -253,6 +271,12 @@ func (r *RouterOSConfig) validate(c *Config) error {
 	}
 	if r.User == "" {
 		return fmt.Errorf("routeros: user must be set")
+	}
+	if r.CountersSource != rosCountersInterface && r.CountersSource != rosCountersQueue {
+		return fmt.Errorf("routeros: counters_source must be %q or %q", rosCountersInterface, rosCountersQueue)
+	}
+	if r.CountersWindowMs < 0 || r.CountersWindowMs > 10000 {
+		return fmt.Errorf("routeros: counters_window_ms must be 0 to 10000")
 	}
 	if r.CountersIntervalMs < 100 {
 		return fmt.Errorf("routeros: counters_interval_ms must be 100 or more")
@@ -376,10 +400,17 @@ func (r *RouterOSConfig) aboveBaseHold() time.Duration {
 	return secondsDur(*r.AboveBaseHoldS)
 }
 
+// The values of counters_source.
+const (
+	rosCountersInterface = "interface"
+	rosCountersQueue     = "queue"
+)
+
 // Defaults of the keys that an old recording does not have.
 const (
 	defaultAboveBaseMinHighS            = 15.0
 	defaultStatsIntervalMin             = 15.0
+	defaultCountersWindowMs             = 1500
 	defaultAboveBaseMinHighGapS         = 2.0
 	defaultBaseRecoverFullAfterS        = 90.0
 	defaultReflectorReplaceMinIntervalS = 30.0
@@ -512,7 +543,9 @@ func printROSDefaults() {
 	fmt.Printf("#   timeout_ms: %d\n", r.TimeoutMs)
 	fmt.Printf("#   queue: %s\n", r.Queue)
 	fmt.Printf("#   interface: %s\n", r.Interface)
+	fmt.Printf("#   counters_source: %s  # interface (rx/tx-byte of interface) or queue (bytes of the simple queue)\n", r.CountersSource)
 	fmt.Printf("#   counters_interval_ms: %d\n", r.CountersIntervalMs)
+	fmt.Printf("#   counters_window_ms: %d  # throughput over this window of the reads; <= counters_interval_ms: one difference\n", r.CountersWindowMs)
 	fmt.Printf("#   mtu_dl: %d\n", r.MTUDl)
 	fmt.Printf("#   mtu_ul: %d\n", r.MTUUl)
 	fmt.Printf("#   dl_step_kbps: %d\n", r.DlStepKbps)

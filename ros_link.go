@@ -102,9 +102,9 @@ func (r *rosLink) run(ctx context.Context, rateCh chan<- RateStats) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
-	var prevRx, prevTx int64
-	var prevT, nextGate time.Time
-	havePrev := false
+	// The throughput over counters_window_ms (ros_counters.go).
+	win := rosCounterWindow{window: time.Duration(r.cfg.CountersWindowMs) * time.Millisecond}
+	var nextGate time.Time
 	for {
 		select {
 		case <-ctx.Done():
@@ -117,30 +117,42 @@ func (r *rosLink) run(ctx context.Context, rateCh chan<- RateStats) {
 			r.checkGate(ctx, now)
 		}
 		t := time.Now()
-		rx, tx, err := rosReadCounters(r.readAPI, r.cfg.Interface)
+		rx, tx, err := r.readCounters()
 		if err != nil {
-			r.logErr(t, "reading counters of %s: %v", r.cfg.Interface, err)
-			havePrev = false
+			r.logErr(t, "reading counters (%s): %v", r.counterName(), err)
+			win.reset()
 			continue
 		}
 		r.ok()
-		if havePrev && rx >= prevRx && tx >= prevTx {
-			el := t.Sub(prevT).Seconds()
-			if el > 0 {
-				stats := RateStats{
-					DlRateKbps: counterKbps(rx-prevRx, el),
-					UlRateKbps: counterKbps(tx-prevTx, el),
-					Timestamp:  t,
-				}
-				select {
-				case rateCh <- stats:
-				case <-ctx.Done():
-					return
-				}
+		if dlBps, ulBps, ok := win.add(t, float64(rx), float64(tx)); ok {
+			stats := RateStats{
+				DlRateKbps: counterKbps(int64(dlBps), 1),
+				UlRateKbps: counterKbps(int64(ulBps), 1),
+				Timestamp:  t,
+			}
+			select {
+			case rateCh <- stats:
+			case <-ctx.Done():
+				return
 			}
 		}
-		prevRx, prevTx, prevT, havePrev = rx, tx, t, true
 	}
+}
+
+// readCounters reads the byte counters of the source (counters_source):
+// rx is the download, tx the upload.
+func (r *rosLink) readCounters() (rx, tx int64, err error) {
+	if r.cfg.CountersSource == rosCountersQueue {
+		return rosReadQueueBytes(r.readAPI, r.cfg.Queue)
+	}
+	return rosReadCounters(r.readAPI, r.cfg.Interface)
+}
+
+func (r *rosLink) counterName() string {
+	if r.cfg.CountersSource == rosCountersQueue {
+		return "queue " + r.cfg.Queue
+	}
+	return "interface " + r.cfg.Interface
 }
 
 // checkGate reads the active default route and, if needed, the limit of
@@ -225,8 +237,8 @@ func (c *LinkController) initROS(recorder *Recorder) {
 	if r.DryRun {
 		mode = "DRY RUN (no writes)"
 	}
-	c.logger.Infof("[%s] routeros: %s, queue %s, interface %s, gate %s, steps %d/%d kbps, %s",
-		c.name, r.Address, r.Queue, r.Interface, r.GateInterface, r.DlStepKbps, r.UlStepKbps, mode)
+	c.logger.Infof("[%s] routeros: %s, queue %s, interface %s, gate %s, steps %d/%d kbps, throughput from %s, %s",
+		c.name, r.Address, r.Queue, r.Interface, r.GateInterface, r.DlStepKbps, r.UlStepKbps, c.ros.counterName(), mode)
 }
 
 // rosEvents returns the channel of the RouterOS events (nil without
