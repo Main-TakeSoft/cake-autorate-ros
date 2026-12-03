@@ -128,8 +128,8 @@ func (r *rosLink) run(ctx context.Context, rateCh chan<- RateStats) {
 			el := t.Sub(prevT).Seconds()
 			if el > 0 {
 				stats := RateStats{
-					DlRateKbps: float64(rx-prevRx) * 8 / 1000 / el,
-					UlRateKbps: float64(tx-prevTx) * 8 / 1000 / el,
+					DlRateKbps: counterKbps(rx-prevRx, el),
+					UlRateKbps: counterKbps(tx-prevTx, el),
 					Timestamp:  t,
 				}
 				select {

@@ -131,6 +131,18 @@ cake-autorate-ros replay -modes config -downmax 2 -downmaxul 0,1,2 plik.jsonl.gz
 
 Dla każdego pliku: wiersz `recorded` (faktyczne zapisy) i po wierszu na wariant: liczba zapisów, zapisy/h, w dół/w górę, `rec` (kroki powrotu do `base`, zawarte w „w górę”), `idle` (kierunki ustawione na `base` w IDLE), `held` (spadki wstrzymane przez `down_min_load_pct`), `ahold` (epizody decay ponad `base` wstrzymane przez `above_base_hold_s`, choćby na chwilę; oszczędność widać w `writes`), `rfull` (zapisy wprost do `base` z `base_recover_full_after_s`, zawarte w `rec`), `mhold` (epizody wysokiego obciążenia, w których `above_base_min_high_s` wstrzymał pierwszy krok ponad `base`), `blk` (epizody wysokiego obciążenia ≥ `max(minhigh, 5 s)` bez kroku ponad `base`; pod wariantem linia `blocked dl: N without a step above base [below_base 4, up_interval 2]` z rozbiciem na przyczyny; w `recorded` `-`), `repl` (wymiany reflektorów: w `recorded` — zdarzenia `reflector_reset` z nagrania; w wariantach — symulacja strażnika na pingach z nagrania: aktywne = reflektory z pingiem w ostatnich 3 s, „zapasowy” = ten sam reflektor z czystym oknem, więc to przybliżenie liczby wymian, nie ich przebiegu), średni limit DL/UL ważony czasem, min/max DL. Pod każdym wariantem dwie linie `high load dl/ul`: liczba epizodów wysokiego obciążenia (względem limitu wariantu) w kubełkach długości `<5s, 5-10s, 10-15s, 15-30s, >30s` i najdłuższy — `gap` liczony z `above_base_min_high_gap_s` (tak jak licznik `above_base_min_high_s`), `strict` z przerwą na każdej niskiej próbce; do doboru `minhigh`. **To porównanie kontrfaktyczne**: pingi i ruch w nagraniu powstały pod faktycznym limitem, więc pokazuje kierunek decyzji i liczbę zapisów każdego trybu, nie opóźnienie, jakie by dał. Uruchamiać na Linuksie (upstream nie buduje się na Windows) albo w kontenerze: `/container shell autorate`.
 
+## Sprawdzenie liczników (`counters`)
+
+Polecenie czyta liczniki interfejsu tak jak program (`rx-byte`/`tx-byte` z `/interface/print`, dl = rx, ul = tx, `Δbajtów × 8 / Δt`) i w tej samej chwili `/interface/monitor-traffic` (oraz `fp-*`, jeśli są), a potem drukuje obie wartości w Mbit/s, średnie i stosunek liczniki/monitor-traffic. Nic nie zapisuje. Najlepiej uruchomić w trakcie speedtestu:
+
+```
+/container shell autorate
+cake-autorate-ros counters -config /etc/cake-autorate/config.yaml -s 30
+cake-autorate-ros counters -interface ether1 -interval-ms 500 -s 20   # jak w programie (counters_interval_ms)
+```
+
+Stosunek ≈ 1,00 oznacza, że liczniki zgadzają się z RouterOS, a różnica względem speedtestu jest gdzie indziej (np. inny ruch na łączu). Stosunek ≈ 2 oznacza, że RouterOS podwaja `rx-byte`/`tx-byte` na tym interfejsie (wtedy wybór innego licznika albo interfejsu). Kolumny `fp`/`monfp` pokazują ruch fast-path.
+
 ## Rozwój
 
 ```
