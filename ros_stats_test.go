@@ -336,3 +336,67 @@ func TestROS_ClockMonotonic(t *testing.T) {
 		t.Fatalf("writes %v after min_write_interval_s", act.writes)
 	}
 }
+
+// min_write_interval_s counts from the end of a write: a write that
+// blocked the loop for 2 s (its event at 50 s, the end at 52 s) does not let
+// a ping received meanwhile (51 s) or right after it write at once
+// (03.12 23:18: 18 ms).
+func TestROS_WriteIntervalFromWriteEnd(t *testing.T) {
+	c, act, t0, _ := newBaseCore(t)
+	c.ros.minHigh = [2]time.Duration{}
+	act.end = t0.Add(52 * time.Second)
+	highLoad(c, t0, 50*time.Second, 50500*time.Millisecond, 190000) // the step up at 50 s
+	if len(act.writes) != 1 || act.writes[0][0] != 220000 || c.ros.lastWrite != act.end {
+		t.Fatalf("writes %v lastWrite %v, want the step up, lastWrite 52 s", act.writes, c.ros.lastWrite.Sub(t0))
+	}
+	bb := func(at time.Duration) {
+		ts := t0.Add(at)
+		c.dl.shaperRateKbps = 150000
+		c.dl.lastBBTime = ts
+		c.dl.delayWindowCount = 3
+		c.rosAfterPing(PingResult{Reflector: "1.1.1.1", RTT: 250 * time.Millisecond, Timestamp: ts})
+	}
+	bb(51 * time.Second)
+	bb(52020 * time.Millisecond)
+	if len(act.writes) != 1 {
+		t.Fatalf("writes %v right after the write", act.writes)
+	}
+	bb(54 * time.Second)
+	if len(act.writes) != 2 {
+		t.Fatalf("writes %v after min_write_interval_s from the end", act.writes)
+	}
+}
+
+// up_block_window (default 2): no step up with 2 of 6 pings over the
+// threshold; 0: bufferbloat_detection_thr.
+func TestROS_UpBlockWindow(t *testing.T) {
+	c, act, t0, _ := newBaseCore(t)
+	c.ros.minHigh = [2]time.Duration{}
+	if c.ros.upBlockWindow != 2 {
+		t.Fatalf("default %d, want 2", c.ros.upBlockWindow)
+	}
+	c.dl.delayWindowCount = 2
+	highLoad(c, t0, 50*time.Second, 55*time.Second, 190000)
+	if len(act.writes) != 0 {
+		t.Fatalf("writes %v with 2/6 over the threshold", act.writes)
+	}
+	if c.ros.upWinHeld != 1 {
+		t.Fatalf("upWinHeld %d, want 1 (one hold)", c.ros.upWinHeld)
+	}
+	c.dl.delayWindowCount = 1
+	highLoad(c, t0, 55*time.Second, 56*time.Second, 190000)
+	if len(act.writes) != 1 {
+		t.Fatalf("writes %v with 1/6, want the step", act.writes)
+	}
+	r := rosTestConfig().RouterOS
+	zero, seven := 0, 7
+	r.UpBlockWindow = &zero
+	if got := r.upBlockWindow(3); got != 3 {
+		t.Fatalf("0: %d, want thr 3", got)
+	}
+	cfg := rosTestConfig()
+	cfg.RouterOS.UpBlockWindow = &seven
+	if err := cfg.RouterOS.validate(cfg); err == nil {
+		t.Fatal("up_block_window 7 > window 6 accepted")
+	}
+}

@@ -59,6 +59,12 @@ import (
 //
 // The stepper is part of Core: it is deterministic and reads no clock.
 
+// limitWriteClock is implemented by an actuator that knows the time at the
+// end of its last write (LinkController: the clock; a replay has none).
+type limitWriteClock interface {
+	LimitWriteEnd() time.Time
+}
+
 // LimitActuator writes the limit of the two directions. It returns false if
 // the write failed. RecordingCore and LinkController implement it.
 type LimitActuator interface {
@@ -119,6 +125,13 @@ type rosState struct {
 	decayHeld [2]bool
 	// clock is the latest time of an event (rosFlush).
 	clock time.Time
+	// upBlockWindow: no step up at high load with this many pings over the
+	// threshold in the delay window (up_block_window).
+	upBlockWindow int
+	// upWinHeld: the steps up that up_block_window held (upWinFlag: the
+	// hold of the direction is counted).
+	upWinHeld int
+	upWinFlag [2]bool
 	// idlePending: Core was in IDLE, the base rates are not written yet.
 	idlePending bool
 
@@ -380,6 +393,7 @@ func (c *Core) EnableROS(r *RouterOSConfig) {
 		upOnlyHighLoad:    r.UpOnlyHighLoad,
 		downHysteresisKbp: float64(r.DownHysteresisKbps),
 		downGrace:         secondsDur(r.DownGraceS),
+		upBlockWindow:     r.upBlockWindow(c.cfg.BufferbloatDetectionThr),
 		downMaxSteps:      [2]int{r.DownMaxSteps, r.downMaxStepsUl()},
 		downMinLoad:       r.DownMinLoadPct / 100,
 		downLoadWindow:    secondsDur(r.DownLoadWindowS),
@@ -599,7 +613,17 @@ func (c *Core) rosFlush(now time.Time) {
 			// No step up with bufferbloat in the delay window now: R can
 			// stay one step above A from before (it is not decreased in
 			// the refractory period of the bufferbloat).
-			bb := ds.delayWindowCount >= c.cfg.BufferbloatDetectionThr
+			bb := ds.delayWindowCount >= s.upBlockWindow
+			if r >= float64(upQ) && (highLoad || !s.upOnlyHighLoad) && now.Sub(s.lastChange[i]) >= s.upInterval[i] {
+				// The count of the steps that up_block_window held: one
+				// for each time without a step between the holds.
+				if bb && !s.upWinFlag[i] {
+					s.upWinFlag[i] = true
+					s.upWinHeld++
+				} else if !bb {
+					s.upWinFlag[i] = false
+				}
+			}
 			if r >= float64(upQ) && (highLoad || !s.upOnlyHighLoad) && !bb && now.Sub(s.lastChange[i]) >= s.upInterval[i] {
 				if s.minHigh[i] > 0 && a <= dc.BaseRateKbps && upQ > dc.BaseRateKbps {
 					// The first step above the base rate: only after
@@ -654,7 +678,18 @@ func (c *Core) rosFlush(now time.Time) {
 	}
 	s.lastWrite = now
 	s.writes++
-	if !la.SetLimit(target[0], target[1]) {
+	ok = la.SetLimit(target[0], target[1])
+	// min_write_interval_s from the end of the write: a slow write blocks
+	// the loop, and the events in the meantime keep their (older) times.
+	// On 03.12 23:18 a write up that ended ~2 s after its event gave a
+	// write down 18 ms after it.
+	if wc, isWC := c.act.(limitWriteClock); isWC {
+		if end := wc.LimitWriteEnd(); end.After(s.lastWrite) {
+			s.lastWrite = end
+			s.clock = end
+		}
+	}
+	if !ok {
 		s.failed++
 		c.logger.Errorf("[%s] routeros: write %d/%d kbps failed, the limit stays %d/%d kbps",
 			c.name, target[0], target[1], s.applied[0], s.applied[1])

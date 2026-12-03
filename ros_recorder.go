@@ -67,3 +67,11 @@ func (rc *RecordingCore) SetLimit(dl, ul int) bool {
 	rc.record(func(r *Recorder) { r.ROSWrite(rc.name, dl, ul, res, rc.eventTime) })
 	return res
 }
+
+// LimitWriteEnd implements limitWriteClock when the actuator does.
+func (rc *RecordingCore) LimitWriteEnd() time.Time {
+	if wc, ok := rc.act.(limitWriteClock); ok {
+		return wc.LimitWriteEnd()
+	}
+	return time.Time{}
+}

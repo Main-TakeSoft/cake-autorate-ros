@@ -110,6 +110,9 @@ routeros:
   # (rozbieg TCP; 03.12 22:02: 200->160->120M w 2 s, speedtest 137 zamiast 191).
   # 0 = wyłączone. Dobór: replay -downgrace 0,2,4,6.
   down_grace_s: 4
+  # Bez kroku w górę, gdy w oknie opóźnień jest co najmniej tyle złych pingów
+  # (bufferbloat "w drodze"). 0 = bufferbloat_detection_thr. Domyślnie 2.
+  up_block_window: 2
   # Jedno cięcie na bufferbloat najwyżej o tyle kroków od bieżącego limitu;
   # kolejne dopiero po ponownym wykryciu. Bez tego przy rozpędzaniu (speedtest,
   # load ~50%) nowy limit = achieved x 0,75-0,99 dawał 200M -> 80M jednym zapisem.

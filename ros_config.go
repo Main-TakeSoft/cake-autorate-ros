@@ -68,6 +68,12 @@ type RouterOSConfig struct {
 	// UpIntervalS is the minimum time between a change of a direction and
 	// the next increase of this direction (one step).
 	UpIntervalS float64 `yaml:"up_interval_s" json:"up_interval_s"`
+	// UpBlockWindow: no step up at high load while at least this many pings
+	// of the delay window are over the threshold (bufferbloat on the way).
+	// On 03.12 23:18 a step 200 -> 220M at a window 2/6 came 18 ms before a
+	// decrease (window 3/6). 0: bufferbloat_detection_thr (as up to
+	// v0.1.6). Default: 2.
+	UpBlockWindow *int `yaml:"up_block_window" json:"up_block_window,omitempty"`
 	// UpOnlyHighLoad: an increase only at high load (against the applied
 	// limit). Without it, the slow return to the base rate also increases.
 	UpOnlyHighLoad bool `yaml:"up_only_high_load" json:"up_only_high_load"`
@@ -323,6 +329,9 @@ func (r *RouterOSConfig) validate(c *Config) error {
 	if v := r.statsInterval(); v < 0 || (v > 0 && v < time.Minute) {
 		return fmt.Errorf("routeros: stats_interval_min must be 0 (off) or 1 or more")
 	}
+	if v := r.upBlockWindow(c.BufferbloatDetectionThr); v < 0 || (r.UpBlockWindow != nil && *r.UpBlockWindow > c.BufferbloatDetectionWindow) {
+		return fmt.Errorf("routeros: up_block_window must be 0 to bufferbloat_detection_window (%d)", c.BufferbloatDetectionWindow)
+	}
 	if r.DownGraceS < 0 {
 		return fmt.Errorf("routeros: down_grace_s must not be negative (0: off)")
 	}
@@ -418,6 +427,7 @@ const (
 	defaultAboveBaseMinHighS            = 15.0
 	defaultStatsIntervalMin             = 15.0
 	defaultCountersWindowMs             = 1500
+	defaultUpBlockWindow                = 2
 	defaultAboveBaseMinHighGapS         = 2.0
 	defaultBaseRecoverFullAfterS        = 90.0
 	defaultReflectorReplaceMinIntervalS = 30.0
@@ -492,6 +502,19 @@ func (r *RouterOSConfig) downMaxStepsUl() int {
 	return *r.DownMaxStepsUl
 }
 
+// upBlockWindow is up_block_window (default 2); 0, or a value above thr
+// (bufferbloat_detection_thr), gives thr: at thr the window is bufferbloat.
+func (r *RouterOSConfig) upBlockWindow(thr int) int {
+	v := defaultUpBlockWindow
+	if r.UpBlockWindow != nil {
+		v = *r.UpBlockWindow
+	}
+	if v == 0 || v > thr {
+		return thr
+	}
+	return v
+}
+
 // statsInterval is stats_interval_min (default 15; 0: off).
 func (r *RouterOSConfig) statsInterval() time.Duration {
 	m := defaultStatsIntervalMin
@@ -560,6 +583,7 @@ func printROSDefaults() {
 	fmt.Printf("#   min_write_interval_s: %g\n", r.MinWriteIntervalS)
 	fmt.Printf("#   up_interval_s: %g\n", r.UpIntervalS)
 	fmt.Printf("#   up_only_high_load: %t\n", r.UpOnlyHighLoad)
+	fmt.Printf("#   up_block_window: %d  # no step up with this many pings over the threshold in the delay window; 0: bufferbloat_detection_thr\n", defaultUpBlockWindow)
 	fmt.Printf("#   down_hysteresis_kbps: %d\n", r.DownHysteresisKbps)
 	fmt.Printf("#   down_grace_s: %g  # no decrease on bufferbloat in the first seconds of high load; 0: off\n", r.DownGraceS)
 	fmt.Printf("#   down_max_steps: %d  # one decrease on bufferbloat at most this many steps; 0: no limit\n", r.DownMaxSteps)

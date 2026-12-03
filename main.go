@@ -31,6 +31,7 @@ import (
 var version = "dev"
 
 func main() {
+	startedAt := time.Now() // ROS: the time to the first log line (ros_log.go)
 	if len(os.Args) > 1 && os.Args[1] == "calibrate" {
 		os.Exit(runCalibrate(os.Args[2:]))
 	}
@@ -67,6 +68,8 @@ func main() {
 		os.Exit(1)
 	}
 
+	configLoaded := time.Now()
+
 	if *checkConfig {
 		os.Exit(reportConfigCheck(os.Stdout, os.Stderr, cfg, *strict))
 	}
@@ -89,6 +92,7 @@ func main() {
 	}
 	defer logger.Close()
 	rosSetupLogger(logger, cfg) // ROS: ros_log.go (TZ, log_timestamps)
+	rosLogStartup(logger, cfg, startedAt, configLoaded)
 
 	logger.Infof("cake-autorate-go %s starting (%d link(s))", version, len(cfg.Links))
 	for _, w := range cfg.Warnings() {

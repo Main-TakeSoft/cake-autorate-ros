@@ -101,7 +101,7 @@ func (s *rosState) noteUpBlock(c *Core, dir Direction, now time.Time, upNow, wri
 		cause = rosBlockBelowBase
 	case upQ > floorStep(float64(dc.MaxRateKbps), step):
 		cause = rosBlockMax
-	case ds.delayWindowCount >= c.cfg.BufferbloatDetectionThr || s.lastBB[i].After(s.high[i].since):
+	case ds.delayWindowCount >= s.upBlockWindow || s.lastBB[i].After(s.high[i].since):
 		cause = rosBlockBufferbloat
 	case upNow && writeWait:
 		cause = rosBlockWriteInterval
@@ -180,6 +180,7 @@ type rosCounters struct {
 	idle                              int
 	held, aboveHeld, minHighHeld      int
 	graceHeld                         int
+	upWinHeld                         int
 	blocked                           [rosBlockCauses]int
 	pings, timeouts                   int
 	toIdle, toRunning                 int
@@ -197,6 +198,7 @@ func (s *rosState) counters() rosCounters {
 		idle:        s.idleWrites,
 		held:        s.held, aboveHeld: s.aboveHeld, minHighHeld: s.minHighHeld,
 		graceHeld: s.graceHeld,
+		upWinHeld: s.upWinHeld,
 		pings:     s.pings, timeouts: s.timeouts,
 		toIdle: s.toIdle, toRunning: s.toRunning,
 	}
@@ -223,6 +225,7 @@ func (k rosCounters) sub(o rosCounters) rosCounters {
 	d.aboveHeld -= o.aboveHeld
 	d.minHighHeld -= o.minHighHeld
 	d.graceHeld -= o.graceHeld
+	d.upWinHeld -= o.upWinHeld
 	for c := range d.blocked {
 		d.blocked[c] -= o.blocked[c]
 	}
@@ -273,7 +276,7 @@ func (c *Core) ROSStatsLine(g *rosReflectorGuard, now time.Time) string {
 	}
 	fmt.Fprintf(&b, ", decay %d; up high %d, recover %d, full %d; idle %d",
 		d.decay, d.upHigh, d.recoverStep, d.recoverFull, d.idle)
-	fmt.Fprintf(&b, "; held bb %d, grace %d, decay %d, up %d", d.held, d.graceHeld, d.aboveHeld, d.minHighHeld)
+	fmt.Fprintf(&b, "; held bb %d, grace %d, decay %d, up %d, up window %d", d.held, d.graceHeld, d.aboveHeld, d.minHighHeld, d.upWinHeld)
 	blocked, causes := 0, []string{}
 	for cause, n := range d.blocked {
 		if n > 0 {

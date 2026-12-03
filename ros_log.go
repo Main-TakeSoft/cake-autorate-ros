@@ -29,6 +29,20 @@ func (l *Logger) SetTimestamps(on bool) {
 	}
 }
 
+// rosLogStartup logs the time from the start of the process to the first
+// log line if it is long (03.12 23:16: 30 s after "started" of the
+// container): the read of the config and the open of the log file (on a
+// USB disk) are the steps before it.
+func rosLogStartup(logger *Logger, cfg *Config, startedAt, configLoaded time.Time) {
+	if cfg.RouterOS == nil {
+		return
+	}
+	if total := time.Since(startedAt); total >= 2*time.Second {
+		logger.Infof("routeros: %.1fs from the start of the process to the first log line: config %.1fs, log file %.1fs",
+			total.Seconds(), configLoaded.Sub(startedAt).Seconds(), time.Since(configLoaded).Seconds())
+	}
+}
+
 // rosSetupLogger applies routeros.log_timestamps and logs the time zone.
 // main calls it after it makes the logger (ROS hook).
 func rosSetupLogger(logger *Logger, cfg *Config) {

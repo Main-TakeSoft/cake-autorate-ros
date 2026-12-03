@@ -357,6 +357,14 @@ func (c *LinkController) rosStatsC() <-chan time.Time {
 	return c.ros.statsTicker.C
 }
 
+// LimitWriteEnd implements limitWriteClock: the end of the last write.
+func (c *LinkController) LimitWriteEnd() time.Time {
+	if c.ros == nil {
+		return time.Time{}
+	}
+	return c.ros.lastWriteAt
+}
+
 // SetLimit implements LimitActuator. Only the goroutine of Run calls it.
 func (c *LinkController) SetLimit(dlKbps, ulKbps int) bool {
 	r := c.ros
@@ -368,8 +376,14 @@ func (c *LinkController) SetLimit(dlKbps, ulKbps int) bool {
 		c.logger.Infof("[%s] routeros: DRY: /queue simple set %s max-limit=%s", c.name, r.cfg.Queue, ml)
 		return true
 	}
+	start := time.Now()
 	defer func() { r.lastWriteAt = time.Now() }()
-	return r.writeLimit(ml) == nil
+	err := r.writeLimit(ml)
+	// A slow write blocks the loop (the events wait).
+	if d := time.Since(start); d >= time.Second {
+		c.logger.Infof("[%s] routeros: the write of max-limit=%s took %.1fs", c.name, ml, d.Seconds())
+	}
+	return err == nil
 }
 
 // writeLimit sets max-limit. After an error of the connection (EOF, a

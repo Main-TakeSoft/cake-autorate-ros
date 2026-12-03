@@ -15,7 +15,11 @@ type limitActuator struct {
 	fakeActuator
 	writes [][2]int
 	fail   bool
+	end    time.Time
 }
+
+// LimitWriteEnd implements limitWriteClock: end, if set (zero: no clock).
+func (a *limitActuator) LimitWriteEnd() time.Time { return a.end }
 
 func (a *limitActuator) SetLimit(dl, ul int) bool {
 	a.writes = append(a.writes, [2]int{dl, ul})
