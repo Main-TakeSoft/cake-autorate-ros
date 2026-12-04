@@ -474,3 +474,26 @@ func TestROS_GraceMinLoadConfig(t *testing.T) {
 		t.Fatalf("0: %v, want high_load_thr", v)
 	}
 }
+
+// A sample over 120% of the limit is a spike; isolated: the next sample is
+// below high_load_thr (04.12 08:43:02: 414 Mbit/s at 240M).
+func TestROS_LoadSpikes(t *testing.T) {
+	c, _, t0, _ := newBaseCore(t)
+	thr := c.cfg.HighLoadThr
+	// 188% (next 50%: isolated), 150% (next 145%), 145% (next at thr), 130% at the end.
+	for _, load := range []float64{0.75, 1.88, 0.5, 0.95, 1.5, 1.45, thr, 0.9, 1.3} {
+		c.ros.spikes[0].add(load, thr)
+	}
+	sp := c.ros.spikes[0]
+	if sp.n != 4 || sp.isolated != 1 || sp.max != 1.88 {
+		t.Fatalf("spikes %+v, want 4, isolated 1, max 188%%", sp)
+	}
+	line := c.ROSStatsLine(nil, t0.Add(10*time.Second))
+	if !strings.Contains(line, "; load spikes dl 4 (isolated 1), max 188%, ul 0") {
+		t.Fatalf("stats line %q", line)
+	}
+	c.ros.spikes[0].add(0.5, thr) // the pending spike of 130%: isolated
+	if line := c.ROSStatsLine(nil, t0.Add(20*time.Second)); !strings.Contains(line, "; load spikes dl 0, ul 0") || c.ros.spikes[0].isolated != 2 {
+		t.Fatalf("second stats line %q, spikes %+v", line, c.ros.spikes[0])
+	}
+}

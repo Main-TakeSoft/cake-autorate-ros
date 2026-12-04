@@ -174,6 +174,8 @@ type rosState struct {
 	// graceMinLoad (down_grace_min_load_pct), with the gap minHighGap.
 	graceEp      [2]rosHighStreak
 	graceMinLoad float64
+	// spikes are the throughput samples over rosSpikeLoad (ros_stats.go).
+	spikes [2]rosSpikes
 	// cuts are the decreases on bufferbloat of each direction: their
 	// number of steps (sum, max) and how many down_max_steps limited.
 	cuts [2]rosCuts
@@ -244,6 +246,7 @@ func (c *Core) rosAfterRate(stats RateStats) {
 			s.upHeld[i] = false
 			c.rosEpisodeEnd(dir, d)
 		}
+		s.spikes[i].add(c.getDirState(dir).loadPercent, c.cfg.HighLoadThr)
 		if s.downGrace > 0 {
 			if _, ended := s.graceEp[i].update(stats.Timestamp, c.getDirState(dir).loadPercent >= s.graceMinLoad, s.minHighGap); ended {
 				s.graceLogged[i] = false

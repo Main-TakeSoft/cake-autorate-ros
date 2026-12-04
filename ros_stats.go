@@ -171,6 +171,45 @@ func (c *Core) rosTransition(to State) (quiet bool) {
 	return s.quiet
 }
 
+// rosSpikeLoad is the load of a throughput sample that is a spike: on
+// 04.12 08:43:02 monitor-traffic gave 414 Mbit/s at the limit 240M (load
+// 188%), between samples at the limit.
+const rosSpikeLoad = 1.2
+
+// rosSpikes counts the samples over rosSpikeLoad of a direction. isolated
+// are the spikes with the next sample below high_load_thr: alone, such a
+// spike starts an episode of high load (and of down_grace_s).
+type rosSpikes struct {
+	n, isolated    int
+	max, periodMax float64 // the largest load: of all samples, of the period of the stats line
+	pending        bool    // the last sample was a spike
+}
+
+// add counts a sample with the load load (a fraction).
+func (k *rosSpikes) add(load, highLoadThr float64) {
+	if k.pending {
+		k.pending = false
+		if load < highLoadThr {
+			k.isolated++
+		}
+	}
+	if load > rosSpikeLoad {
+		k.n++
+		k.max = max(k.max, load)
+		k.periodMax = max(k.periodMax, load)
+		k.pending = true
+	}
+}
+
+// part is the text of n spikes, isolated of them, with the largest load mx
+// (the stats line and replay).
+func (k rosSpikes) part(n, isolated int, mx float64) string {
+	if n == 0 {
+		return "0"
+	}
+	return fmt.Sprintf("%d (isolated %d), max %.0f%%", n, isolated, 100*mx)
+}
+
 // rosCounters are the counts of the stats line.
 type rosCounters struct {
 	writes, failed                    int
@@ -185,6 +224,7 @@ type rosCounters struct {
 	pings, timeouts                   int
 	toIdle, toRunning                 int
 	replaced, replPostponed, linkLoss int // from the reflector guard
+	spikes, spikesIsolated            [2]int
 }
 
 func (s *rosState) counters() rosCounters {
@@ -201,6 +241,9 @@ func (s *rosState) counters() rosCounters {
 		upWinHeld: s.upWinHeld,
 		pings:     s.pings, timeouts: s.timeouts,
 		toIdle: s.toIdle, toRunning: s.toRunning,
+	}
+	for i, sp := range s.spikes {
+		k.spikes[i], k.spikesIsolated[i] = sp.n, sp.isolated
 	}
 	for i := range s.blocked {
 		for c, n := range s.blocked[i] {
@@ -236,6 +279,10 @@ func (k rosCounters) sub(o rosCounters) rosCounters {
 	d.replaced -= o.replaced
 	d.replPostponed -= o.replPostponed
 	d.linkLoss -= o.linkLoss
+	for i := range d.spikes {
+		d.spikes[i] -= o.spikes[i]
+		d.spikesIsolated[i] -= o.spikesIsolated[i]
+	}
 	return d
 }
 
@@ -294,5 +341,9 @@ func (c *Core) ROSStatsLine(g *rosReflectorGuard, now time.Time) string {
 		fmt.Fprintf(&b, " (%.1f%%)", 100*float64(d.timeouts)/float64(d.pings))
 	}
 	fmt.Fprintf(&b, "; idle %d, running %d", d.toIdle, d.toRunning)
+	fmt.Fprintf(&b, "; load spikes dl %s, ul %s",
+		s.spikes[0].part(d.spikes[0], d.spikesIsolated[0], s.spikes[0].periodMax),
+		s.spikes[1].part(d.spikes[1], d.spikesIsolated[1], s.spikes[1].periodMax))
+	s.spikes[0].periodMax, s.spikes[1].periodMax = 0, 0
 	return b.String()
 }

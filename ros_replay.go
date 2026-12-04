@@ -345,9 +345,10 @@ type replayStats struct {
 	// by direction and cause (ros_stats.go). Not in the recorded line.
 	blocked     [2][rosBlockCauses]int
 	haveBlocked bool
-	cuts        [2]rosCuts // the decreases on bufferbloat
-	graceHeld   int        // decreases held by down_grace_s (events)
-	upWinHeld   int        // steps up held by up_block_window
+	cuts        [2]rosCuts   // the decreases on bufferbloat
+	graceHeld   int          // decreases held by down_grace_s (events)
+	upWinHeld   int          // steps up held by up_block_window
+	spikes      [2]rosSpikes // the samples over rosSpikeLoad
 	// episodes are the lengths of the high load of each direction (DL,
 	// UL): with above_base_min_high_gap_s (gap) and with each low sample
 	// as a break (strict).
@@ -674,6 +675,7 @@ func replayROS(path string, v replayVariant) (*replayStats, error) {
 		st.cuts = core.ros.cuts
 		st.graceHeld = core.ros.graceHeld
 		st.upWinHeld = core.ros.upWinHeld
+		st.spikes = core.ros.spikes
 	}
 	return st, err
 }
@@ -740,6 +742,9 @@ func (s *replayStats) printEpisodes() {
 	for i, name := range []string{"dl", "ul"} {
 		e := &s.episodes[i]
 		fmt.Printf("      high load %s: gap %gs %s; strict %s\n", name, s.episodeGap.Seconds(), f(e.gapN, e.gapMax), f(e.strictN, e.strictMax))
+		if k := s.spikes[i]; k.n > 0 {
+			fmt.Printf("      load spikes %s (> %.0f%%): %s\n", name, 100*rosSpikeLoad, k.part(k.n, k.isolated, k.max))
+		}
 		if i == 0 && s.graceHeld > 0 {
 			fmt.Printf("      held by down_grace_s: %d decreases (dl+ul)\n", s.graceHeld)
 		}
