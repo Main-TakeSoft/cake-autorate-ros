@@ -170,6 +170,10 @@ type rosState struct {
 	// graceLogged: the hold of the episode of high load is logged.
 	graceHeld   int
 	graceLogged [2]bool
+	// graceEp is the episode of load for down_grace_s: the load at least
+	// graceMinLoad (down_grace_min_load_pct), with the gap minHighGap.
+	graceEp      [2]rosHighStreak
+	graceMinLoad float64
 	// cuts are the decreases on bufferbloat of each direction: their
 	// number of steps (sum, max) and how many down_max_steps limited.
 	cuts [2]rosCuts
@@ -238,8 +242,12 @@ func (c *Core) rosAfterRate(stats RateStats) {
 		high := c.getDirState(dir).loadPercent >= c.cfg.HighLoadThr
 		if d, ended := s.high[i].update(stats.Timestamp, high, s.minHighGap); ended {
 			s.upHeld[i] = false
-			s.graceLogged[i] = false
 			c.rosEpisodeEnd(dir, d)
+		}
+		if s.downGrace > 0 {
+			if _, ended := s.graceEp[i].update(stats.Timestamp, c.getDirState(dir).loadPercent >= s.graceMinLoad, s.minHighGap); ended {
+				s.graceLogged[i] = false
+			}
 		}
 		if high {
 			s.highLoadAt[i] = stats.Timestamp
@@ -350,6 +358,13 @@ func (w *rosWhy) describe(c *Core, dir Direction, from, to int, now time.Time) s
 		} else {
 			fmt.Fprintf(&b, "; high load for %.1fs", now.Sub(h.since).Seconds())
 		}
+		if s := c.ros; s.downGrace > 0 {
+			if g := s.graceEp[dirIdx(dir)]; g.since.IsZero() {
+				fmt.Fprintf(&b, ", no load >= %.0f%% (down_grace_s)", 100*s.graceMinLoad)
+			} else {
+				fmt.Fprintf(&b, ", load >= %.0f%% for %.1fs (down_grace_s)", 100*s.graceMinLoad, now.Sub(g.since).Seconds())
+			}
+		}
 	case w.decays > 0:
 		fmt.Fprintf(&b, "down: decay to base %d kbps (%d steps", base, w.decays)
 		if w.lowLoadFor > 0 {
@@ -404,6 +419,7 @@ func (c *Core) EnableROS(r *RouterOSConfig) {
 		upOnlyHighLoad:    r.UpOnlyHighLoad,
 		downHysteresisKbp: float64(r.DownHysteresisKbps),
 		downGrace:         secondsDur(r.DownGraceS),
+		graceMinLoad:      r.graceMinLoad(c.cfg.HighLoadThr),
 		upBlockWindow:     r.upBlockWindow(c.cfg.BufferbloatDetectionThr),
 		sampleSpan:        r.sampleSpan(),
 		downMaxSteps:      [2]int{r.DownMaxSteps, r.downMaxStepsUl()},
@@ -560,14 +576,14 @@ func (c *Core) rosFlush(now time.Time) {
 
 		switch {
 		case r < float64(a)-s.downHysteresisKbp && a <= maxQ && s.downGrace > 0 &&
-			s.why[i].bbDecreases > 0 && !s.high[i].since.IsZero() && now.Sub(s.high[i].since) < s.downGrace:
+			s.why[i].bbDecreases > 0 && !s.graceEp[i].since.IsZero() && now.Sub(s.graceEp[i].since) < s.downGrace:
 			// The start of a load: the delay of the slow start, not
 			// a lower capacity. No decrease.
 			s.graceHeld++
 			if !s.graceLogged[i] {
 				s.graceLogged[i] = true
-				c.logger.Infof("[%s] routeros: [%s] decrease held: bufferbloat %.1fs after the start of high load < down_grace_s %.0fs; %s",
-					c.name, dir, now.Sub(s.high[i].since).Seconds(), s.downGrace.Seconds(), s.why[i].describe(c, dir, a, floorStep(r, step), now))
+				c.logger.Infof("[%s] routeros: [%s] decrease held: bufferbloat %.1fs after the start of load >= %.0f%% < down_grace_s %.0fs; %s",
+					c.name, dir, now.Sub(s.graceEp[i].since).Seconds(), 100*s.graceMinLoad, s.downGrace.Seconds(), s.why[i].describe(c, dir, a, floorStep(r, step), now))
 			}
 			ds.shaperRateKbps = float64(a)
 			s.why[i] = rosWhy{}

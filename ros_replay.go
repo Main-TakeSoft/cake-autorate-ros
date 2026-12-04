@@ -47,12 +47,13 @@ func runReplay(args []string) int {
 	ulUps := fs.String("ulup", "", "comma-separated routeros.ul_up_interval_s variants, e.g. 10,20,45")
 	cwindows := fs.String("cwindow", "", "comma-separated routeros.counters_window_ms variants: the throughput samples of the recording averaged over this window (recordings of v0.1.4 or older: one difference of 500 ms), e.g. 0,1000,1500,2000")
 	upBlocks := fs.String("upblock", "", "comma-separated routeros.up_block_window variants (0: bufferbloat_detection_thr), e.g. 0,2,3")
+	graceLoads := fs.String("graceload", "", "comma-separated routeros.down_grace_min_load_pct variants (0: high_load_thr), e.g. 0,30,40")
 	downGraces := fs.String("downgrace", "", "comma-separated routeros.down_grace_s variants (0: off), e.g. 0,2,4,6")
 	downMaxUls := fs.String("downmaxul", "", "comma-separated routeros.down_max_steps_ul variants (0: no limit), e.g. 0,1,2")
 	downMaxs := fs.String("downmax", "", "comma-separated routeros.down_max_steps variants (0: no limit), e.g. 0,1,2,3")
 	replMins := fs.String("replmin", "", "comma-separated routeros.reflector_replace_min_interval_s variants (0: off), e.g. 0,30")
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "usage: %s replay [-modes M1,M2] [-config FILE]... [-thr T1,T2] [-minload P1,P2] [-recover S1,S2] [-idlebase 0,1] [-abovehold S1,S2] [-minhigh S1,S2] [-minhighgap S1,S2] [-recoverfull S1,S2] [-ulminhigh S1,S2] [-ulup S1,S2] [-cwindow MS1,MS2] [-downgrace S1,S2] [-upblock N1,N2] [-downmax N1,N2] [-downmaxul N1,N2] [-replmin S1,S2] RECORDING.jsonl[.gz]...\n", os.Args[0])
+		fmt.Fprintf(fs.Output(), "usage: %s replay [-modes M1,M2] [-config FILE]... [-thr T1,T2] [-minload P1,P2] [-recover S1,S2] [-idlebase 0,1] [-abovehold S1,S2] [-minhigh S1,S2] [-minhighgap S1,S2] [-recoverfull S1,S2] [-ulminhigh S1,S2] [-ulup S1,S2] [-cwindow MS1,MS2] [-downgrace S1,S2] [-graceload P1,P2] [-upblock N1,N2] [-downmax N1,N2] [-downmaxul N1,N2] [-replmin S1,S2] RECORDING.jsonl[.gz]...\n", os.Args[0])
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -94,6 +95,7 @@ func runReplay(args []string) int {
 		{"downmax", "dm", downMaxs, func(v *replayVariant, x float64) { v.downMax = x }, func(x float64) bool { return x == float64(int(x)) }},
 		{"cwindow", "cw", cwindows, func(v *replayVariant, x float64) { v.cwindowMs = x }, nil},
 		{"downgrace", "dg", downGraces, func(v *replayVariant, x float64) { v.downGraceS = x }, nil},
+		{"graceload", "gl", graceLoads, func(v *replayVariant, x float64) { v.graceLoad = x }, func(x float64) bool { return x <= 100 }},
 		{"upblock", "ub", upBlocks, func(v *replayVariant, x float64) { v.upBlock = x }, func(x float64) bool { return x == float64(int(x)) }},
 		{"downmaxul", "dmu", downMaxUls, func(v *replayVariant, x float64) { v.downMaxUl = x }, func(x float64) bool { return x == float64(int(x)) }},
 		{"replmin", "rm", replMins, func(v *replayVariant, x float64) { v.replMinS = x }, nil},
@@ -230,6 +232,7 @@ type replayVariant struct {
 	downMax      float64 // routeros.down_max_steps, -1: unchanged
 	downMaxUl    float64 // routeros.down_max_steps_ul, -1: unchanged
 	downGraceS   float64 // routeros.down_grace_s, -1: unchanged
+	graceLoad    float64 // routeros.down_grace_min_load_pct, -1: unchanged
 	upBlock      float64 // routeros.up_block_window, -1: unchanged
 	cwindowMs    float64 // average the throughput samples over this window (ms), -1: no
 	ulMinHighS   float64 // routeros.ul_above_base_min_high_s, -1: unchanged
@@ -240,7 +243,7 @@ type replayVariant struct {
 // newReplayVariant returns a variant that changes nothing.
 func newReplayVariant(base *Config) replayVariant {
 	return replayVariant{base: base, thrMs: -1, minLoadPct: -1, recoverS: -1, idleBase: -1,
-		aboveHoldS: -1, minHighS: -1, minHighGapS: -1, recoverFullS: -1, replMinS: -1, downMax: -1, downMaxUl: -1, downGraceS: -1, cwindowMs: -1, upBlock: -1, ulMinHighS: -1, ulUpS: -1, mode: "config"}
+		aboveHoldS: -1, minHighS: -1, minHighGapS: -1, recoverFullS: -1, replMinS: -1, downMax: -1, downMaxUl: -1, downGraceS: -1, graceLoad: -1, cwindowMs: -1, upBlock: -1, ulMinHighS: -1, ulUpS: -1, mode: "config"}
 }
 
 // config returns a copy of cfg with the changes of the variant.
@@ -312,6 +315,10 @@ func (v replayVariant) config(header *Config) (*Config, error) {
 	}
 	if v.downGraceS >= 0 {
 		ros.DownGraceS = v.downGraceS
+	}
+	if v.graceLoad >= 0 {
+		x := v.graceLoad
+		ros.DownGraceMinLoadPct = &x
 	}
 	if v.downMaxUl >= 0 {
 		n := int(v.downMaxUl)

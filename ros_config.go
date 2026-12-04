@@ -94,6 +94,12 @@ type RouterOSConfig struct {
 	// achieved 294M at the limit 200M, window 6/6) it gave 200 -> 160 ->
 	// 120M in 2 s and 137 Mbit/s instead of 191. 0: off.
 	DownGraceS float64 `yaml:"down_grace_s" json:"down_grace_s,omitempty"`
+	// DownGraceMinLoadPct: the episode of down_grace_s starts at this load
+	// (percent of the applied limit), not only at high_load_thr: on 04.12
+	// 00:13 a speed test gave bufferbloat at a load of 50% ("no high
+	// load") and 200 -> 160M. Default: down_min_load_pct; 0 (or
+	// down_min_load_pct 0): high_load_thr (as up to v0.1.9).
+	DownGraceMinLoadPct *float64 `yaml:"down_grace_min_load_pct" json:"down_grace_min_load_pct,omitempty"`
 	// DownMaxStepsUl: down_max_steps of the upload (in steps of the
 	// upload). Default: down_max_steps.
 	DownMaxStepsUl *int `yaml:"down_max_steps_ul" json:"down_max_steps_ul,omitempty"`
@@ -335,6 +341,9 @@ func (r *RouterOSConfig) validate(c *Config) error {
 	if r.DownGraceS < 0 {
 		return fmt.Errorf("routeros: down_grace_s must not be negative (0: off)")
 	}
+	if v := r.DownGraceMinLoadPct; v != nil && (*v < 0 || *v > 100) {
+		return fmt.Errorf("routeros: down_grace_min_load_pct must be 0 to 100 (0: high_load_thr)")
+	}
 	if r.DownMaxSteps < 0 || r.downMaxStepsUl() < 0 {
 		return fmt.Errorf("routeros: down_max_steps and down_max_steps_ul must not be negative (0: no limit)")
 	}
@@ -525,6 +534,19 @@ func (r *RouterOSConfig) sampleSpan() time.Duration {
 	return time.Duration(max(r.CountersWindowMs, r.CountersIntervalMs)+200) * time.Millisecond
 }
 
+// graceMinLoad is down_grace_min_load_pct as a fraction: by default
+// down_min_load_pct; 0 gives highLoadThr (a fraction).
+func (r *RouterOSConfig) graceMinLoad(highLoadThr float64) float64 {
+	v := r.DownMinLoadPct
+	if r.DownGraceMinLoadPct != nil {
+		v = *r.DownGraceMinLoadPct
+	}
+	if v <= 0 {
+		return highLoadThr
+	}
+	return v / 100
+}
+
 // statsInterval is stats_interval_min (default 15; 0: off).
 func (r *RouterOSConfig) statsInterval() time.Duration {
 	m := defaultStatsIntervalMin
@@ -595,7 +617,8 @@ func printROSDefaults() {
 	fmt.Printf("#   up_only_high_load: %t\n", r.UpOnlyHighLoad)
 	fmt.Printf("#   up_block_window: %d  # no step up with this many pings over the threshold in the delay window; 0: bufferbloat_detection_thr\n", defaultUpBlockWindow)
 	fmt.Printf("#   down_hysteresis_kbps: %d\n", r.DownHysteresisKbps)
-	fmt.Printf("#   down_grace_s: %g  # no decrease on bufferbloat in the first seconds of high load; 0: off\n", r.DownGraceS)
+	fmt.Printf("#   down_grace_s: %g  # no decrease on bufferbloat in the first seconds of a load; 0: off\n", r.DownGraceS)
+	fmt.Printf("#   down_grace_min_load_pct: %g  # the load that starts the episode of down_grace_s; default down_min_load_pct; 0: high_load_thr\n", r.DownMinLoadPct)
 	fmt.Printf("#   down_max_steps: %d  # one decrease on bufferbloat at most this many steps; 0: no limit\n", r.DownMaxSteps)
 	fmt.Printf("#   down_max_steps_ul: %d  # default down_max_steps\n", r.downMaxStepsUl())
 	fmt.Printf("#   down_min_load_pct: %g  # 0: off\n", r.DownMinLoadPct)

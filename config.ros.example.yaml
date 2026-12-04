@@ -106,10 +106,14 @@ routeros:
   stats_interval_min: 15
   # false: bez daty/czasu na początku linii logu (RouterOS/VictoriaLogs dodają własny).
   log_timestamps: true
-  # Przez pierwsze tyle s epizodu wysokiego obciążenia bufferbloat nie tnie
+  # Przez pierwsze tyle s epizodu obciążenia bufferbloat nie tnie
   # (rozbieg TCP; 03.12 22:02: 200->160->120M w 2 s, speedtest 137 zamiast 191).
   # 0 = wyłączone. Dobór: replay -downgrace 0,2,4,6.
   down_grace_s: 4
+  # Obciążenie (% limitu), od którego liczy się epizod down_grace_s. Domyślnie
+  # down_min_load_pct; 0 = high_load_thr (jak do v0.1.9). 04.12 00:13: rozbieg
+  # przy load 50% ("no high load") dał 200->160M. Dobór: replay -graceload 0,30,40.
+  # down_grace_min_load_pct: 30
   # Bez kroku w górę, gdy w oknie opóźnień jest co najmniej tyle złych pingów
   # (bufferbloat "w drodze"). 0 = bufferbloat_detection_thr. Domyślnie 2.
   up_block_window: 2

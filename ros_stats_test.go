@@ -254,7 +254,7 @@ func TestROS_DownGrace(t *testing.T) {
 	if len(act.writes) != 0 || c.ros.graceHeld != 2 || c.dl.shaperRateKbps != 200000 {
 		t.Fatalf("writes %v graceHeld %d rate %.0f in the grace", act.writes, c.ros.graceHeld, c.dl.shaperRateKbps)
 	}
-	if n := strings.Count(buf.String(), "down_grace_s"); n != 1 {
+	if n := strings.Count(buf.String(), "decrease held: bufferbloat"); n != 1 {
 		t.Fatalf("%d log lines of the grace, want 1:\n%s", n, buf.String())
 	}
 	highLoad(c, t0, 11*time.Second, 15*time.Second, 290000)
@@ -424,5 +424,53 @@ func TestROS_LoadAfterDecrease(t *testing.T) {
 	c.HandleRate(RateStats{DlRateKbps: 1000, UlRateKbps: 19000, Timestamp: ts.Add(2 * time.Second)})
 	if got := c.ul.loadPercent; got != 0.95 {
 		t.Fatalf("load %.2f after the change, want 19/20", got)
+	}
+}
+
+// The episode of down_grace_s starts at down_grace_min_load_pct, below
+// high_load_thr (04.12 00:13: bufferbloat at a load of 50%, "no high
+// load", 200 -> 160M). With the threshold at high_load_thr, the cut goes.
+func TestROS_DownGraceMinLoad(t *testing.T) {
+	for _, tc := range []struct {
+		minLoad float64 // fraction; 0: high_load_thr
+		writes  int
+	}{{0.3, 0}, {0, 1}} {
+		c, act, t0, buf := newBaseCore(t)
+		c.ros.downGrace = 4 * time.Second
+		c.ros.graceMinLoad = tc.minLoad
+		if tc.minLoad == 0 {
+			c.ros.graceMinLoad = c.cfg.HighLoadThr
+		}
+		highLoad(c, t0, 10*time.Second, 11*time.Second, 100000) // 50% of 200M
+		if !c.ros.high[0].since.IsZero() {
+			t.Fatal("high load at 50%")
+		}
+		ts := t0.Add(11 * time.Second)
+		c.dl.shaperRateKbps = 150000
+		c.dl.lastBBTime = ts
+		c.dl.delayWindowCount = 6
+		c.rosAfterPing(PingResult{Reflector: "1.1.1.1", RTT: 250 * time.Millisecond, Timestamp: ts})
+		if len(act.writes) != tc.writes {
+			t.Fatalf("min load %.2f: writes %v, want %d\n%s", tc.minLoad, act.writes, tc.writes, buf.String())
+		}
+		if tc.writes == 0 && !strings.Contains(buf.String(), "after the start of load >= 30% < down_grace_s 4s") {
+			t.Fatalf("no grace line:\n%s", buf.String())
+		}
+	}
+}
+
+func TestROS_GraceMinLoadConfig(t *testing.T) {
+	r := &RouterOSConfig{DownMinLoadPct: 30}
+	if v := r.graceMinLoad(0.75); v != 0.3 {
+		t.Fatalf("default %v, want down_min_load_pct", v)
+	}
+	x := 40.0
+	r.DownGraceMinLoadPct = &x
+	if v := r.graceMinLoad(0.75); v != 0.4 {
+		t.Fatalf("set %v", v)
+	}
+	x = 0
+	if v := r.graceMinLoad(0.75); v != 0.75 {
+		t.Fatalf("0: %v, want high_load_thr", v)
 	}
 }
