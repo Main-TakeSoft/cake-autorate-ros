@@ -134,6 +134,10 @@ routeros:
   # skacze też bez ruchu - to nie bufor. 0 = wyłączone (jak w oryginale).
   down_min_load_pct: 50
   down_load_window_s: 5
+  # Ile próbek przepustowości z down_load_window_s musi mieć obciążenie
+  # >= down_min_load_pct (DL i UL). 05.12: jeden zryw 1 s (35%) przy
+  # opóźnieniu komórki LTE dał cięcie 200->160M. 1 = szczyt okna (do v0.1.11).
+  # down_min_load_samples: 2
 
   gate_interface: ether1       # zapis tylko, gdy aktywna trasa domyślna wychodzi przez ether1
   gate_interval_s: 5

@@ -109,6 +109,12 @@ type RouterOSConfig struct {
 	// the delay also jumps without traffic: this is not a queue.
 	DownMinLoadPct  float64 `yaml:"down_min_load_pct" json:"down_min_load_pct"`
 	DownLoadWindowS float64 `yaml:"down_load_window_s" json:"down_load_window_s"`
+	// DownMinLoadSamples: down_min_load_pct holds when fewer than this many
+	// throughput samples in the last DownLoadWindowS are at or above it
+	// (for both directions). On 05.12 (LTE, RTT 165-257 ms at a load of
+	// 0-7%) one sample of 35% (one burst of 1 s) let 200 -> 160M through.
+	// Default 2; 1: the peak of the window (as up to v0.1.11).
+	DownMinLoadSamples *int `yaml:"down_min_load_samples" json:"down_min_load_samples,omitempty"`
 	// BaseRecoverIntervalS: below the base rate, without high load and
 	// without bufferbloat, one step up toward the base rate at most each
 	// this many seconds (after the last change of the direction and the
@@ -308,6 +314,9 @@ func (r *RouterOSConfig) validate(c *Config) error {
 	if r.DownMinLoadPct < 0 || r.DownMinLoadPct > 100 || r.DownLoadWindowS < 0 {
 		return fmt.Errorf("routeros: down_min_load_pct must be 0 to 100, down_load_window_s not negative")
 	}
+	if n := r.DownMinLoadSamples; n != nil && (*n < 1 || float64(*n) > r.DownLoadWindowS) {
+		return fmt.Errorf("routeros: down_min_load_samples must be 1 to down_load_window_s (%g)", r.DownLoadWindowS)
+	}
 	if v := r.recoverInterval(); v < 0 || (v > 0 && v < secondsDur(r.MinWriteIntervalS)) {
 		return fmt.Errorf("routeros: base_recover_interval_s must be 0 (off) or >= min_write_interval_s")
 	}
@@ -437,6 +446,7 @@ const (
 	defaultStatsIntervalMin             = 15.0
 	defaultCountersWindowMs             = 1500
 	defaultUpBlockWindow                = 2
+	defaultDownMinLoadSamples           = 2
 	defaultAboveBaseMinHighGapS         = 2.0
 	defaultBaseRecoverFullAfterS        = 90.0
 	defaultReflectorReplaceMinIntervalS = 30.0
@@ -547,6 +557,15 @@ func (r *RouterOSConfig) graceMinLoad(highLoadThr float64) float64 {
 	return v / 100
 }
 
+// downMinLoadSamples is down_min_load_samples (default 2, at most
+// down_load_window_s, at least 1).
+func (r *RouterOSConfig) downMinLoadSamples() int {
+	if r.DownMinLoadSamples == nil {
+		return max(1, min(defaultDownMinLoadSamples, int(r.DownLoadWindowS)))
+	}
+	return *r.DownMinLoadSamples
+}
+
 // statsInterval is stats_interval_min (default 15; 0: off).
 func (r *RouterOSConfig) statsInterval() time.Duration {
 	m := defaultStatsIntervalMin
@@ -623,6 +642,7 @@ func printROSDefaults() {
 	fmt.Printf("#   down_max_steps_ul: %d  # default down_max_steps\n", r.downMaxStepsUl())
 	fmt.Printf("#   down_min_load_pct: %g  # 0: off\n", r.DownMinLoadPct)
 	fmt.Printf("#   down_load_window_s: %g\n", r.DownLoadWindowS)
+	fmt.Printf("#   down_min_load_samples: %d  # a decrease on bufferbloat needs this many samples >= down_min_load_pct in down_load_window_s (dl and ul); 1: the peak (as up to v0.1.11)\n", r.downMinLoadSamples())
 	fmt.Printf("#   base_recover_interval_s: %g  # default up_interval_s; 0: off\n", *r.BaseRecoverIntervalS)
 	fmt.Printf("#   above_base_hold_s: %g  # decay above base: 1 step after this low load; default up_interval_s; 0: off\n", *r.AboveBaseHoldS)
 	fmt.Printf("#   above_base_min_high_s: %g  # first step above base after this high load; 0: off\n", *r.AboveBaseMinHighS)

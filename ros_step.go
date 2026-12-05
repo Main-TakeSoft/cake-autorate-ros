@@ -81,11 +81,14 @@ type rosState struct {
 	downMaxSteps      [2]int        // in steps of the direction; 0: a decrease on bufferbloat has no limit of steps
 	downMinLoad       float64       // fraction, 0: off
 	downLoadWindow    time.Duration
-	recoverInterval   time.Duration    // 0: no recovery
-	aboveHold         time.Duration    // 0: no hold of the decay above the base rate
-	minHigh           [2]time.Duration // 0: the first step above the base rate does not wait (UL: ul_above_base_min_high_s)
-	recoverFull       time.Duration    // 0: no full recovery to the base rate
-	idleRestoreBase   bool
+	// downMinLoadSamples: down_min_load_pct needs this many samples at or
+	// above it in downLoadWindow (1: the peak).
+	downMinLoadSamples int
+	recoverInterval    time.Duration    // 0: no recovery
+	aboveHold          time.Duration    // 0: no hold of the decay above the base rate
+	minHigh            [2]time.Duration // 0: the first step above the base rate does not wait (UL: ul_above_base_min_high_s)
+	recoverFull        time.Duration    // 0: no full recovery to the base rate
+	idleRestoreBase    bool
 	// quiet: the changes RUNNING <-> IDLE go to the debug log (the stats
 	// line counts them).
 	quiet bool
@@ -152,6 +155,9 @@ type rosState struct {
 	// held: decreases on bufferbloat that down_min_load_pct held back.
 	held         int
 	heldLoggedAt time.Time
+	// heldSamples: of held, the decreases with the peak load at or above
+	// down_min_load_pct, held by down_min_load_samples.
+	heldSamples  int
 	heldSinceLog int
 	// aboveHeld: episodes of decay above the base rate that
 	// above_base_hold_s held back (at least for some time).
@@ -264,6 +270,33 @@ func (c *Core) rosAfterRate(stats RateStats) {
 	c.rosFlush(stats.Timestamp)
 }
 
+// loadSamples is the number of the throughput samples of a direction in
+// the last downLoadWindow with the load (against the applied limit) at or
+// above thr.
+func (s *rosState) loadSamples(i int, thr float64) int {
+	if s.applied[i] <= 0 {
+		return 0
+	}
+	n := 0
+	for _, smp := range s.samples {
+		v := smp.dl
+		if i == 1 {
+			v = smp.ul
+		}
+		if v/float64(s.applied[i]) >= thr {
+			n++
+		}
+	}
+	return n
+}
+
+// minLoadOK: down_min_load_pct lets a decrease on bufferbloat of the
+// direction through: off, or at least downMinLoadSamples samples at or
+// above it in the window (1: the peak).
+func (s *rosState) minLoadOK(i int) bool {
+	return s.downMinLoad == 0 || s.loadSamples(i, s.downMinLoad) >= max(1, s.downMinLoadSamples)
+}
+
 // peakLoad is the peak throughput of a direction in the last
 // downLoadWindow against the applied limit.
 func (s *rosState) peakLoad(i int) float64 {
@@ -317,7 +350,7 @@ func (c *Core) rosAfterPing(p PingResult) {
 				}
 			}
 			if ds.lastBBTime.Equal(p.Timestamp) {
-				if s.downMinLoad == 0 || s.peakLoad(dirIdx(dir)) >= s.downMinLoad {
+				if s.minLoadOK(dirIdx(dir)) {
 					s.lastBB[dirIdx(dir)] = p.Timestamp
 				}
 				w.bbDecreases++
@@ -416,26 +449,27 @@ func dirIdx(dir Direction) int {
 // EnableROS turns the stepper on. Call it before Start.
 func (c *Core) EnableROS(r *RouterOSConfig) {
 	c.ros = &rosState{
-		step:              [2]int{r.DlStepKbps, r.UlStepKbps},
-		minWriteInterval:  secondsDur(r.MinWriteIntervalS),
-		upInterval:        [2]time.Duration{secondsDur(r.UpIntervalS), r.ulUpInterval()},
-		upOnlyHighLoad:    r.UpOnlyHighLoad,
-		downHysteresisKbp: float64(r.DownHysteresisKbps),
-		downGrace:         secondsDur(r.DownGraceS),
-		graceMinLoad:      r.graceMinLoad(c.cfg.HighLoadThr),
-		upBlockWindow:     r.upBlockWindow(c.cfg.BufferbloatDetectionThr),
-		sampleSpan:        r.sampleSpan(),
-		downMaxSteps:      [2]int{r.DownMaxSteps, r.downMaxStepsUl()},
-		downMinLoad:       r.DownMinLoadPct / 100,
-		downLoadWindow:    secondsDur(r.DownLoadWindowS),
-		recoverInterval:   r.recoverInterval(),
-		aboveHold:         r.aboveBaseHold(),
-		minHigh:           [2]time.Duration{r.aboveBaseMinHigh(), r.ulAboveBaseMinHigh()},
-		minHighGap:        r.aboveBaseMinHighGap(),
-		recoverFull:       r.recoverFullAfter(),
-		idleRestoreBase:   r.idleRestoreBase(),
-		quiet:             r.statsInterval() > 0,
-		blockMin:          [2]time.Duration{max(r.aboveBaseMinHigh(), rosBlockMinDefault), max(r.ulAboveBaseMinHigh(), rosBlockMinDefault)},
+		step:               [2]int{r.DlStepKbps, r.UlStepKbps},
+		minWriteInterval:   secondsDur(r.MinWriteIntervalS),
+		upInterval:         [2]time.Duration{secondsDur(r.UpIntervalS), r.ulUpInterval()},
+		upOnlyHighLoad:     r.UpOnlyHighLoad,
+		downHysteresisKbp:  float64(r.DownHysteresisKbps),
+		downGrace:          secondsDur(r.DownGraceS),
+		graceMinLoad:       r.graceMinLoad(c.cfg.HighLoadThr),
+		upBlockWindow:      r.upBlockWindow(c.cfg.BufferbloatDetectionThr),
+		sampleSpan:         r.sampleSpan(),
+		downMaxSteps:       [2]int{r.DownMaxSteps, r.downMaxStepsUl()},
+		downMinLoad:        r.DownMinLoadPct / 100,
+		downLoadWindow:     secondsDur(r.DownLoadWindowS),
+		downMinLoadSamples: r.downMinLoadSamples(),
+		recoverInterval:    r.recoverInterval(),
+		aboveHold:          r.aboveBaseHold(),
+		minHigh:            [2]time.Duration{r.aboveBaseMinHigh(), r.ulAboveBaseMinHigh()},
+		minHighGap:         r.aboveBaseMinHighGap(),
+		recoverFull:        r.recoverFullAfter(),
+		idleRestoreBase:    r.idleRestoreBase(),
+		quiet:              r.statsInterval() > 0,
+		blockMin:           [2]time.Duration{max(r.aboveBaseMinHigh(), rosBlockMinDefault), max(r.ulAboveBaseMinHigh(), rosBlockMinDefault)},
 	}
 }
 
@@ -591,15 +625,20 @@ func (c *Core) rosFlush(now time.Time) {
 			ds.shaperRateKbps = float64(a)
 			s.why[i] = rosWhy{}
 		case r < float64(a)-s.downHysteresisKbp && a <= maxQ && s.downMinLoad > 0 &&
-			s.why[i].bbDecreases > 0 && s.peakLoad(i) < s.downMinLoad:
-			// Bufferbloat without load: a delay jump of the link, not
-			// a queue. No decrease.
+			s.why[i].bbDecreases > 0 && !s.minLoadOK(i):
+			// Bufferbloat without load (or one burst of a second): a
+			// delay jump of the link, not a queue. No decrease.
 			s.held++
 			s.heldSinceLog++
+			peak := s.peakLoad(i)
+			if peak >= s.downMinLoad {
+				s.heldSamples++
+			}
 			// At most one line each minute: on LTE, the delay jumps often.
 			if s.heldLoggedAt.IsZero() || now.Sub(s.heldLoggedAt) >= time.Minute {
-				c.logger.Infof("[%s] routeros: [%s] held %d decrease(s): bufferbloat at peak load %.0f%% < down_min_load_pct %.0f%%; last: %s",
-					c.name, dir, s.heldSinceLog, 100*s.peakLoad(i), 100*s.downMinLoad, s.why[i].describe(c, dir, a, floorStep(r, step), now))
+				c.logger.Infof("[%s] routeros: [%s] held %d decrease(s): bufferbloat at peak load %.0f%%, %d/%d samples >= %.0f%% (down_min_load_pct, down_min_load_samples); last: %s",
+					c.name, dir, s.heldSinceLog, 100*peak, s.loadSamples(i, s.downMinLoad), max(1, s.downMinLoadSamples), 100*s.downMinLoad,
+					s.why[i].describe(c, dir, a, floorStep(r, step), now))
 				s.heldLoggedAt = now
 				s.heldSinceLog = 0
 			}

@@ -22,6 +22,7 @@ func newMinLoadCore(t *testing.T, pct float64) (*Core, *limitActuator, time.Time
 	c, act, t0 := newROSTestCore(t)
 	c.ros.downMinLoad = pct / 100
 	c.ros.downLoadWindow = 5 * time.Second
+	c.ros.downMinLoadSamples = 1 // the peak (as up to v0.1.11): ros_minloadsamples_test.go
 	return c, act, t0
 }
 

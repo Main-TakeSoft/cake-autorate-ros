@@ -92,7 +92,7 @@ func TestROS_StatsLine(t *testing.T) {
 	line := c.ROSStatsLine(g, t0.Add(15*time.Minute))
 	for _, want := range []string{
 		"stats since start: limit 220000/30000 kbps (dl/ul), RUNNING, gate open",
-		"writes 1;", "up high 1, recover 0, full 0", "held bb 0, grace 0, decay 0, up 1",
+		"writes 1;", "up high 1, recover 0, full 0", "held bb 0, samples 0, grace 0, decay 0, up 1",
 		"blocked 0;", "reflectors replaced 3, postponed 1, link loss 2", "pings 10, missed 2 (20.0%)",
 	} {
 		if !strings.Contains(line, want) {

@@ -47,13 +47,14 @@ func runReplay(args []string) int {
 	ulUps := fs.String("ulup", "", "comma-separated routeros.ul_up_interval_s variants, e.g. 10,20,45")
 	cwindows := fs.String("cwindow", "", "comma-separated routeros.counters_window_ms variants: the throughput samples of the recording averaged over this window (recordings of v0.1.4 or older: one difference of 500 ms), e.g. 0,1000,1500,2000")
 	upBlocks := fs.String("upblock", "", "comma-separated routeros.up_block_window variants (0: bufferbloat_detection_thr), e.g. 0,2,3")
+	minLoadSamples := fs.String("minloadsamples", "", "comma-separated routeros.down_min_load_samples variants (1: the peak, as up to v0.1.11), e.g. 1,2,3")
 	graceLoads := fs.String("graceload", "", "comma-separated routeros.down_grace_min_load_pct variants (0: high_load_thr), e.g. 0,30,40")
 	downGraces := fs.String("downgrace", "", "comma-separated routeros.down_grace_s variants (0: off), e.g. 0,2,4,6")
 	downMaxUls := fs.String("downmaxul", "", "comma-separated routeros.down_max_steps_ul variants (0: no limit), e.g. 0,1,2")
 	downMaxs := fs.String("downmax", "", "comma-separated routeros.down_max_steps variants (0: no limit), e.g. 0,1,2,3")
 	replMins := fs.String("replmin", "", "comma-separated routeros.reflector_replace_min_interval_s variants (0: off), e.g. 0,30")
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "usage: %s replay [-modes M1,M2] [-config FILE]... [-thr T1,T2] [-minload P1,P2] [-recover S1,S2] [-idlebase 0,1] [-abovehold S1,S2] [-minhigh S1,S2] [-minhighgap S1,S2] [-recoverfull S1,S2] [-ulminhigh S1,S2] [-ulup S1,S2] [-cwindow MS1,MS2] [-downgrace S1,S2] [-graceload P1,P2] [-upblock N1,N2] [-downmax N1,N2] [-downmaxul N1,N2] [-replmin S1,S2] RECORDING.jsonl[.gz]...\n", os.Args[0])
+		fmt.Fprintf(fs.Output(), "usage: %s replay [-modes M1,M2] [-config FILE]... [-thr T1,T2] [-minload P1,P2] [-minloadsamples N1,N2] [-recover S1,S2] [-idlebase 0,1] [-abovehold S1,S2] [-minhigh S1,S2] [-minhighgap S1,S2] [-recoverfull S1,S2] [-ulminhigh S1,S2] [-ulup S1,S2] [-cwindow MS1,MS2] [-downgrace S1,S2] [-graceload P1,P2] [-upblock N1,N2] [-downmax N1,N2] [-downmaxul N1,N2] [-replmin S1,S2] RECORDING.jsonl[.gz]...\n", os.Args[0])
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -84,6 +85,7 @@ func runReplay(args []string) int {
 	dims := []dim{
 		{"thr", "thr", thrs, func(v *replayVariant, x float64) { v.thrMs = x }, nil},
 		{"minload", "ml", minLoads, func(v *replayVariant, x float64) { v.minLoadPct = x }, nil},
+		{"minloadsamples", "mls", minLoadSamples, func(v *replayVariant, x float64) { v.minLoadSamples = x }, func(x float64) bool { return x >= 1 && x == float64(int(x)) }},
 		{"recover", "rec", recovers, func(v *replayVariant, x float64) { v.recoverS = x }, nil},
 		{"idlebase", "idle", idleBases, func(v *replayVariant, x float64) { v.idleBase = x }, func(x float64) bool { return x == 0 || x == 1 }},
 		{"abovehold", "ah", aboveHolds, func(v *replayVariant, x float64) { v.aboveHoldS = x }, nil},
@@ -218,31 +220,32 @@ func parseFloats(s string) ([]float64, error) {
 
 // replayVariant is a config variant of a replay.
 type replayVariant struct {
-	label        string
-	base         *Config // nil: the config of the recording
-	thrMs        float64 // owd_delta_delay_thr_ms, -1: unchanged
-	minLoadPct   float64 // routeros.down_min_load_pct, -1: unchanged
-	recoverS     float64 // routeros.base_recover_interval_s, -1: unchanged
-	idleBase     float64 // routeros.idle_restore_base (0, 1), -1: unchanged
-	aboveHoldS   float64 // routeros.above_base_hold_s, -1: unchanged
-	minHighS     float64 // routeros.above_base_min_high_s, -1: unchanged
-	minHighGapS  float64 // routeros.above_base_min_high_gap_s, -1: unchanged
-	recoverFullS float64 // routeros.base_recover_full_after_s, -1: unchanged
-	replMinS     float64 // routeros.reflector_replace_min_interval_s, -1: unchanged
-	downMax      float64 // routeros.down_max_steps, -1: unchanged
-	downMaxUl    float64 // routeros.down_max_steps_ul, -1: unchanged
-	downGraceS   float64 // routeros.down_grace_s, -1: unchanged
-	graceLoad    float64 // routeros.down_grace_min_load_pct, -1: unchanged
-	upBlock      float64 // routeros.up_block_window, -1: unchanged
-	cwindowMs    float64 // average the throughput samples over this window (ms), -1: no
-	ulMinHighS   float64 // routeros.ul_above_base_min_high_s, -1: unchanged
-	ulUpS        float64 // routeros.ul_up_interval_s, -1: unchanged
-	mode         string  // "config": the mode of the config
+	label          string
+	base           *Config // nil: the config of the recording
+	thrMs          float64 // owd_delta_delay_thr_ms, -1: unchanged
+	minLoadPct     float64 // routeros.down_min_load_pct, -1: unchanged
+	minLoadSamples float64 // routeros.down_min_load_samples, -1: unchanged
+	recoverS       float64 // routeros.base_recover_interval_s, -1: unchanged
+	idleBase       float64 // routeros.idle_restore_base (0, 1), -1: unchanged
+	aboveHoldS     float64 // routeros.above_base_hold_s, -1: unchanged
+	minHighS       float64 // routeros.above_base_min_high_s, -1: unchanged
+	minHighGapS    float64 // routeros.above_base_min_high_gap_s, -1: unchanged
+	recoverFullS   float64 // routeros.base_recover_full_after_s, -1: unchanged
+	replMinS       float64 // routeros.reflector_replace_min_interval_s, -1: unchanged
+	downMax        float64 // routeros.down_max_steps, -1: unchanged
+	downMaxUl      float64 // routeros.down_max_steps_ul, -1: unchanged
+	downGraceS     float64 // routeros.down_grace_s, -1: unchanged
+	graceLoad      float64 // routeros.down_grace_min_load_pct, -1: unchanged
+	upBlock        float64 // routeros.up_block_window, -1: unchanged
+	cwindowMs      float64 // average the throughput samples over this window (ms), -1: no
+	ulMinHighS     float64 // routeros.ul_above_base_min_high_s, -1: unchanged
+	ulUpS          float64 // routeros.ul_up_interval_s, -1: unchanged
+	mode           string  // "config": the mode of the config
 }
 
 // newReplayVariant returns a variant that changes nothing.
 func newReplayVariant(base *Config) replayVariant {
-	return replayVariant{base: base, thrMs: -1, minLoadPct: -1, recoverS: -1, idleBase: -1,
+	return replayVariant{base: base, thrMs: -1, minLoadPct: -1, minLoadSamples: -1, recoverS: -1, idleBase: -1,
 		aboveHoldS: -1, minHighS: -1, minHighGapS: -1, recoverFullS: -1, replMinS: -1, downMax: -1, downMaxUl: -1, downGraceS: -1, graceLoad: -1, cwindowMs: -1, upBlock: -1, ulMinHighS: -1, ulUpS: -1, mode: "config"}
 }
 
@@ -273,6 +276,10 @@ func (v replayVariant) config(header *Config) (*Config, error) {
 		if ros.DownLoadWindowS == 0 {
 			ros.DownLoadWindowS = 5
 		}
+	}
+	if v.minLoadSamples >= 0 {
+		n := int(v.minLoadSamples)
+		ros.DownMinLoadSamples = &n
 	}
 	if v.recoverS >= 0 {
 		r := v.recoverS
@@ -347,6 +354,7 @@ type replayStats struct {
 	haveBlocked bool
 	cuts        [2]rosCuts   // the decreases on bufferbloat
 	graceHeld   int          // decreases held by down_grace_s (events)
+	heldSamples int          // of held: by down_min_load_samples
 	upWinHeld   int          // steps up held by up_block_window
 	spikes      [2]rosSpikes // the samples over rosSpikeLoad
 	// episodes are the lengths of the high load of each direction (DL,
@@ -674,6 +682,7 @@ func replayROS(path string, v replayVariant) (*replayStats, error) {
 		st.blocked = core.ros.blocked
 		st.cuts = core.ros.cuts
 		st.graceHeld = core.ros.graceHeld
+		st.heldSamples = core.ros.heldSamples
 		st.upWinHeld = core.ros.upWinHeld
 		st.spikes = core.ros.spikes
 	}
@@ -744,6 +753,9 @@ func (s *replayStats) printEpisodes() {
 		fmt.Printf("      high load %s: gap %gs %s; strict %s\n", name, s.episodeGap.Seconds(), f(e.gapN, e.gapMax), f(e.strictN, e.strictMax))
 		if k := s.spikes[i]; k.n > 0 {
 			fmt.Printf("      load spikes %s (> %.0f%%): %s\n", name, 100*rosSpikeLoad, k.part(k.n, k.isolated, k.max))
+		}
+		if i == 0 && s.heldSamples > 0 {
+			fmt.Printf("      held by down_min_load_samples: %d of %d held decreases (dl+ul)\n", s.heldSamples, s.held)
 		}
 		if i == 0 && s.graceHeld > 0 {
 			fmt.Printf("      held by down_grace_s: %d decreases (dl+ul)\n", s.graceHeld)
