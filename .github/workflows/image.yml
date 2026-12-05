@@ -32,11 +32,19 @@ jobs:
   image:
     needs: test
     runs-on: ubuntu-latest
+    # main and the tag push the same sha-<7>: one after the other, in the
+    # order of the pushes (the tag last), never two at once.
+    concurrency:
+      group: image-${{ github.sha }}
+      cancel-in-progress: false
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          # The tags for scripts/ros-version.sh.
+          fetch-depth: 0
 
       - uses: docker/setup-buildx-action@v3
 
@@ -55,8 +63,16 @@ jobs:
             type=semver,pattern={{version}}
             type=raw,value=latest,enable={{is_default_branch}}
 
+      # The version from git, not from the ref: main and the tag build the
+      # same sha-<7>, and both must give it the version of the tag
+      # (v0.1.13-abc1234). A tag pushed after the run of main started: the
+      # fetch before the build still sees it.
       - id: version
-        run: echo "version=${GITHUB_REF_NAME}-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+        run: |
+          git fetch --tags --force --quiet origin
+          v=$(sh scripts/ros-version.sh)
+          echo "version: $v"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
 
       - uses: docker/build-push-action@v6
         with:

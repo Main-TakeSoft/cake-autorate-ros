@@ -615,6 +615,7 @@ func printROSDefaults() {
 	r := RouterOSConfig{}
 	r.applyDefaults()
 	fmt.Printf("\n# ── RouterOS mode ─────────────────────────────────────────────────────────\n")
+	fmt.Printf("# cake-autorate-ros %s\n", version)
 	fmt.Printf("# The limit of a RouterOS simple queue through the API instead of CAKE on\n")
 	fmt.Printf("# this host. Exactly one link; rates must be multiples of the steps.\n")
 	fmt.Printf("# routeros:\n")

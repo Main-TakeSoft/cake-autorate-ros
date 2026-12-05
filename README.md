@@ -79,6 +79,8 @@ ghcr.io/main-takesoft/cake-autorate-ros:sha-<7 znaków>
 ghcr.io/main-takesoft/cake-autorate-ros:<wersja>      # z tagu vX.Y.Z
 ```
 
+Wersja programu (`-version`, linia `starting`, `-defaults`, `program_version` w nagraniach) pochodzi z gita ([scripts/ros-version.sh](scripts/ros-version.sh)), a nie z nazwy gałęzi: commit z tagiem → `v0.1.13-abc1234`, commit po tagu → `v0.1.13-2-gabc1234`, bez tagu → `dev-abc1234`. Obraz `sha-<7>` z commita wydania ma więc wersję wydania, niezależnie od tego, czy zbudował go workflow `main`, czy tagu (do v0.1.12 build z `main` dawał `main-<sha>`). Oba workflowy budują ten sam `sha-<7>` po kolei (grupa `concurrency` po sha), tag jako drugi. Build lokalny: `docker build --build-arg VERSION=$(sh scripts/ros-version.sh) .`
+
 Po pierwszym buildzie pakiet w ghcr.io jest prywatny — ustawić **Public** w ustawieniach pakietu (Package settings → Change visibility).
 
 ## RouterOS (wykonuje administrator routera)
